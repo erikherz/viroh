@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use anyhow::{anyhow, Context, Result};
 use clap::Parser;
-use iroh::{endpoint::presets, Endpoint, EndpointId};
+use iroh::{endpoint::presets, Endpoint, EndpointId, RelayMap, RelayMode};
 use web_transport_quinn::Request;
 
 use viroh::{read_frame, read_meta, ALPN};
@@ -34,6 +34,10 @@ struct Args {
     /// SAN(s) for the self-signed fallback cert (when --cert is not given).
     #[arg(long = "san", default_values_t = [String::from("localhost")])]
     sans: Vec<String>,
+    /// Custom iroh relay URL for dialing senders (e.g. https://server.viroh.net).
+    /// Use the SAME relay the senders are homed on so discovery/connectivity works.
+    #[arg(long)]
+    relay_url: Option<String>,
 }
 
 #[tokio::main]
@@ -47,8 +51,16 @@ async fn main() -> Result<()> {
 
     let args = Args::parse();
 
-    // iroh client used to dial senders by node id. Relay-only iroh is fine here.
-    let iroh_ep = Endpoint::builder(presets::N0).bind().await?;
+    // iroh client used to dial senders by node id. Mirror the fleet's endpoint:
+    // n0 presets (for DNS discovery) plus, optionally, the same custom relay the
+    // senders are homed on.
+    let mut ep_builder = Endpoint::builder(presets::N0);
+    if let Some(url) = &args.relay_url {
+        let map = RelayMap::try_from_iter([url.as_str()])
+            .map_err(|e| anyhow!("invalid --relay-url {url}: {e}"))?;
+        ep_builder = ep_builder.relay_mode(RelayMode::Custom(map));
+    }
+    let iroh_ep = ep_builder.bind().await?;
     iroh_ep.online().await;
     let iroh_ep = Arc::new(iroh_ep);
 
