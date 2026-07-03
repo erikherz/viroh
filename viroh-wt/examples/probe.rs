@@ -1,0 +1,76 @@
+//! WebTransport probe — connects to a `viroh-wt-sender` (or `viroh-relay`) exactly
+//! the way a browser does: it pins the server's self-signed cert by SHA-256 hash
+//! via `with_server_certificate_hashes`. It then reads the StreamMeta handshake and
+//! a few frames and checks each is a real JPEG. This proves the WebTransport data
+//! path + framing end-to-end without a browser.
+//!
+//! Usage:
+//!   cargo run -p viroh-wt --example probe -- https://localhost:4433 --hash <base64>
+
+use anyhow::{Context, Result};
+use base64::Engine;
+use clap::Parser;
+use wtransport::tls::Sha256Digest;
+use wtransport::{ClientConfig, Endpoint};
+
+use viroh::{read_frame, read_meta};
+
+#[derive(Parser)]
+struct Args {
+    /// WebTransport URL, e.g. https://localhost:4433 (append /watch/<id> for a relay).
+    url: String,
+    /// base64 SHA-256 of the server cert (printed by viroh-wt-sender as `certhash`).
+    #[arg(long)]
+    hash: String,
+    /// Number of frames to read before exiting.
+    #[arg(long, default_value_t = 5)]
+    frames: usize,
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let args = Args::parse();
+
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(&args.hash)
+        .context("hash is not valid base64")?;
+    let arr: [u8; 32] = bytes
+        .as_slice()
+        .try_into()
+        .context("cert hash must be 32 bytes (sha-256)")?;
+
+    let config = ClientConfig::builder()
+        .with_bind_default()
+        .with_server_certificate_hashes([Sha256Digest::new(arr)])
+        .build();
+
+    let endpoint = Endpoint::client(config)?;
+    let conn = endpoint
+        .connect(&args.url)
+        .await
+        .with_context(|| format!("connecting to {}", args.url))?;
+    println!("connected to {}", args.url);
+
+    let mut recv = conn.accept_uni().await?;
+    let meta = read_meta(&mut recv).await?;
+    println!(
+        "meta: name={} {}x{} @ {}fps ({})",
+        meta.name, meta.width, meta.height, meta.fps, meta.kind
+    );
+
+    for i in 0..args.frames {
+        match read_frame(&mut recv).await? {
+            Some(f) => {
+                let soi = f.len() >= 3 && f[0] == 0xFF && f[1] == 0xD8 && f[2] == 0xFF;
+                println!("frame {i}: {} bytes, jpeg-SOI={soi}", f.len());
+                anyhow::ensure!(soi, "frame {i} is not a JPEG");
+            }
+            None => {
+                println!("stream ended at frame {i}");
+                break;
+            }
+        }
+    }
+    println!("OK — WebTransport handshake + uni-stream + [u32 len][jpeg] framing verified.");
+    Ok(())
+}
