@@ -106,6 +106,28 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+/// Human-readable description of how iroh is currently reaching the sender: a
+/// holepunched direct UDP path, or traffic relayed through the iroh relay server
+/// (the fallback that keeps a symmetric-NAT sender — one that never knew its own
+/// public IP — reachable). A connection can briefly hold both during migration.
+fn describe_path(conn: &iroh::endpoint::Connection) -> String {
+    use iroh::TransportAddr;
+    let paths = conn.paths();
+    if paths.is_empty() {
+        return "no path yet".to_string();
+    }
+    let mut parts = Vec::new();
+    for p in paths.iter() {
+        parts.push(match p.remote_addr() {
+            TransportAddr::Ip(s) => format!("DIRECT (holepunched) -> {s}"),
+            TransportAddr::Relay(url) => format!("RELAYED via iroh relay {url}"),
+            TransportAddr::Custom(_) => "custom transport".to_string(),
+            _ => "unknown transport".to_string(),
+        });
+    }
+    parts.join(" + ")
+}
+
 /// Bridges one browser session to the sender named in its request path.
 async fn handle(request: Request, iroh_ep: Arc<Endpoint>) -> Result<()> {
     // Path is like `/watch/<node_id>`; take the last non-empty segment.
@@ -120,11 +142,14 @@ async fn handle(request: Request, iroh_ep: Arc<Endpoint>) -> Result<()> {
     let session = request.ok().await?;
     println!("+ browser -> sender {id}");
 
-    // Dial the sender over iroh and read its metadata + frames.
+    // Dial the sender over iroh and read its metadata + frames. The sender never
+    // told us (or itself) its public IP — iroh reaches it by node id, either by a
+    // holepunched DIRECT path or by RELAYING through the iroh relay server.
     let sender_conn = iroh_ep
         .connect(id, ALPN)
         .await
         .with_context(|| format!("dialing sender {id}"))?;
+    println!("  iroh path to {id}: {}", describe_path(&sender_conn));
     let mut recv = sender_conn.accept_uni().await?;
     let meta = read_meta(&mut recv).await?;
 
@@ -134,7 +159,16 @@ async fn handle(request: Request, iroh_ep: Arc<Endpoint>) -> Result<()> {
     let (mut out, _recv) = session.accept_bi().await?;
     viroh::write_meta(&mut out, &meta).await?;
 
+    // iroh usually starts on the relay and upgrades to a direct path once
+    // holepunching completes; log the path again a little way into the stream.
+    let mut n: u64 = 0;
+    let mut logged_upgrade = false;
     while let Some(frame) = read_frame(&mut recv).await? {
+        if !logged_upgrade && n == 60 {
+            println!("  iroh path to {id} (settled): {}", describe_path(&sender_conn));
+            logged_upgrade = true;
+        }
+        n += 1;
         if viroh::write_frame(&mut out, &frame).await.is_err() {
             break;
         }
