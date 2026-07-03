@@ -6,7 +6,6 @@ description = "WebTransport-direct sender and self-hosted relay for viroh browse
 
 [dependencies]
 viroh = { path = ".." }
-wtransport = { version = "0.7", features = ["self-signed"] }
 iroh = "1.0"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util", "time", "signal", "sync"] }
 anyhow = "1"
@@ -14,6 +13,13 @@ clap = { version = "4", features = ["derive"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 base64 = "0.22"
 chrono = { version = "0.4" }
+web-transport-quinn = "0.11.9"
+rcgen = "0.14.8"
+sha2 = "0.11.0"
+rustls-pki-types = "1.15.0"
+rustls-pemfile = "2.2.0"
+url = "2.5.8"
+time = "0.3.53"
 
 [[bin]]
 name = "viroh-wt-sender"

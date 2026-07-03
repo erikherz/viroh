@@ -1,8 +1,7 @@
-//! WebTransport probe — connects to a `viroh-wt-sender` (or `viroh-relay`) exactly
-//! the way a browser does: it pins the server's self-signed cert by SHA-256 hash
-//! via `with_server_certificate_hashes`. It then reads the StreamMeta handshake and
-//! a few frames and checks each is a real JPEG. This proves the WebTransport data
-//! path + framing end-to-end without a browser.
+//! WebTransport probe — connects to a `viroh-wt-sender` (or `viroh-relay`) the way
+//! a browser does: it pins the server's self-signed cert by SHA-256 hash. It reads
+//! the StreamMeta handshake and a few frames and checks each is a real JPEG. This
+//! is a headless regression check for the WebTransport data path + framing.
 //!
 //! Usage:
 //!   cargo run -p viroh-wt --example probe -- https://localhost:4433 --hash <base64>
@@ -10,8 +9,8 @@
 use anyhow::{Context, Result};
 use base64::Engine;
 use clap::Parser;
-use wtransport::tls::Sha256Digest;
-use wtransport::{ClientConfig, Endpoint};
+use url::Url;
+use web_transport_quinn::ClientBuilder;
 
 use viroh::{read_frame, read_meta};
 
@@ -31,27 +30,22 @@ struct Args {
 async fn main() -> Result<()> {
     let args = Args::parse();
 
-    let bytes = base64::engine::general_purpose::STANDARD
+    let hash = base64::engine::general_purpose::STANDARD
         .decode(&args.hash)
         .context("hash is not valid base64")?;
-    let arr: [u8; 32] = bytes
-        .as_slice()
-        .try_into()
-        .context("cert hash must be 32 bytes (sha-256)")?;
 
-    let config = ClientConfig::builder()
-        .with_bind_default()
-        .with_server_certificate_hashes([Sha256Digest::new(arr)])
-        .build();
+    let client = ClientBuilder::new()
+        .with_server_certificate_hashes(vec![hash])
+        .context("configuring client cert pin")?;
 
-    let endpoint = Endpoint::client(config)?;
-    let conn = endpoint
-        .connect(&args.url)
+    let url = Url::parse(&args.url).context("invalid URL")?;
+    let session = client
+        .connect(url)
         .await
         .with_context(|| format!("connecting to {}", args.url))?;
     println!("connected to {}", args.url);
 
-    let mut recv = conn.accept_uni().await?;
+    let mut recv = session.accept_uni().await?;
     let meta = read_meta(&mut recv).await?;
     println!(
         "meta: name={} {}x{} @ {}fps ({})",

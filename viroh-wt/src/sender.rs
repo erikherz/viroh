@@ -1,23 +1,18 @@
 //! viroh-wt-sender — **Type A**: a WebTransport server that streams the viroh
 //! Motion-JPEG protocol *straight to a browser*, with **no relay or gateway in
-//! the path**. The browser pins our self-signed cert via `serverCertificateHashes`,
-//! so the connection is direct and there is no third party that can see or MITM
-//! the video.
+//! the path**. The browser pins our self-signed cert via `serverCertificateHashes`.
 //!
-//! Use this when the sender is reachable (public IP, or a port you control). For
-//! senders behind NAT, use `viroh-relay` instead. See `docs/browser-transport.md`.
+//! Built on the MoQ-ecosystem `web-transport-quinn` stack, which tracks the current
+//! WebTransport-over-HTTP/3 draft that browsers speak. See `docs/browser-transport.md`.
 
+use std::net::{Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use base64::Engine;
 use clap::Parser;
-use tokio::io::AsyncWriteExt;
 use tokio::time::sleep;
-use wtransport::endpoint::IncomingSession;
-use wtransport::tls::Sha256DigestFmt;
-use wtransport::{Endpoint, Identity, ServerConfig};
+use web_transport_quinn::{ServerBuilder, Session};
 
 use viroh::{video, video::TimecodeSource, StreamMeta, FPS, HEIGHT, WIDTH};
 
@@ -30,8 +25,8 @@ struct Args {
     /// UDP port to serve WebTransport (HTTP/3) on.
     #[arg(long, default_value_t = 4433)]
     port: u16,
-    /// Hostname/IP(s) the cert is valid for and that the browser will dial.
-    /// Include the public DNS name or IP the browser actually connects to.
+    /// Hostname/IP(s) the cert is valid for. With `serverCertificateHashes` the
+    /// browser pins by hash, so this is informational, but include the real host.
     #[arg(long = "san", default_values_t = [String::from("localhost")])]
     sans: Vec<String>,
     /// Frames per second.
@@ -68,15 +63,7 @@ async fn main() -> Result<()> {
 
     let args = Args::parse();
 
-    // ECDSA P-256, <=2 week validity: exactly what a browser's
-    // `serverCertificateHashes` requires.
-    let identity = Identity::self_signed(&args.sans).context("generating self-signed identity")?;
-
-    // SHA-256 of the leaf certificate is what the browser pins.
-    let leaf = &identity.certificate_chain().as_slice()[0];
-    let hash = leaf.hash();
-    let hash_b64 = base64::engine::general_purpose::STANDARD.encode(hash.as_ref());
-    let hash_hex = hash.fmt(Sha256DigestFmt::DottedHex);
+    let id = viroh_wt::self_signed(&args.sans).context("generating self-signed identity")?;
 
     let cfg = FrameCfg {
         fps: args.fps,
@@ -93,54 +80,57 @@ async fn main() -> Result<()> {
         fps: args.fps,
     });
 
-    let config = ServerConfig::builder()
-        .with_bind_default(args.port)
-        .with_identity(identity)
-        .build();
-    let server = Endpoint::server(config).context("starting WebTransport endpoint")?;
+    let mut server = ServerBuilder::new()
+        .with_addr(SocketAddr::from((Ipv6Addr::UNSPECIFIED, args.port)))
+        .with_certificate(id.chain, id.key)
+        .context("configuring WebTransport server certificate")?;
 
     let host = args.sans.first().cloned().unwrap_or_else(|| "localhost".into());
     println!("viroh WebTransport sender ready (Type A: direct, no relay).");
     println!("  name     : {}", args.name);
-    println!("  listen   : udp/{}  (HTTP/3)", args.port);
+    println!("  listen   : udp/{}  (HTTP/3, web-transport-quinn)", args.port);
     println!("  url      : https://{host}:{}", args.port);
-    println!("  certhash : {hash_b64}   (base64 sha-256 — the browser pins this)");
-    println!("  certhex  : {hash_hex}");
+    println!("  certhash : {}   (base64 sha-256 — the browser pins this)", id.hash_b64);
     println!(
         "  source   : {}x{} @ {}fps jpeg q{}",
         args.width, args.height, args.fps, args.quality
     );
-    println!("  player   : open wt_player.html?url=https://{host}:{}&hash={hash_b64}", args.port);
+    println!(
+        "  player   : https://viroh.net/wt?url=https://{host}:{}&hash={}",
+        args.port, id.hash_b64
+    );
     println!("  NOTE     : cert valid <=14 days (browser rule) — restart to rotate.");
     println!("  NOTE     : this UDP port must be reachable by the browser (open the AWS SG for public use).");
     println!();
     println!("Waiting for browsers (Ctrl-C to quit)...");
 
-    loop {
-        let incoming = server.accept().await;
+    while let Some(request) = server.accept().await {
         let meta = meta.clone();
         tokio::spawn(async move {
-            if let Err(e) = handle(incoming, cfg, meta).await {
-                eprintln!("- session ended: {e}");
+            match request.ok().await {
+                Ok(session) => {
+                    println!("+ browser connected");
+                    if let Err(e) = serve(session, cfg, meta).await {
+                        println!("- browser ended: {e}");
+                    } else {
+                        println!("- browser disconnected");
+                    }
+                }
+                Err(e) => eprintln!("- session rejected: {e}"),
             }
         });
     }
+
+    Ok(())
 }
 
-/// Accepts one browser WebTransport session and streams meta + frames until it
-/// disconnects.
-async fn handle(incoming: IncomingSession, cfg: FrameCfg, meta: Arc<StreamMeta>) -> Result<()> {
-    let request = incoming.await?;
-    let conn = request.accept().await?;
-    let peer = conn.remote_address();
-    println!("+ browser connected: {peer}");
-
+/// Streams metadata then synthetic frames to one browser until it goes away.
+async fn serve(session: Session, cfg: FrameCfg, meta: Arc<StreamMeta>) -> Result<()> {
     // Server-initiated unidirectional stream carries the video to the browser.
-    let opening = conn.open_uni().await?;
-    let mut stream = opening.await?;
+    let mut send = session.open_uni().await?;
 
     // Reuse the exact viroh wire protocol: StreamMeta then [u32 len][jpeg] frames.
-    viroh::write_meta(&mut stream, &meta).await?;
+    viroh::write_meta(&mut send, &meta).await?;
 
     let mut src = TimecodeSource::new(cfg.width, cfg.height, cfg.fps);
     let start = Instant::now();
@@ -152,7 +142,7 @@ async fn handle(incoming: IncomingSession, cfg: FrameCfg, meta: Arc<StreamMeta>)
         let jpeg = video::encode_jpeg(&frame, cfg.quality)?;
 
         // A write error means the browser hung up; that's a normal exit.
-        if viroh::write_frame(&mut stream, &jpeg).await.is_err() {
+        if viroh::write_frame(&mut send, &jpeg).await.is_err() {
             break;
         }
 
@@ -165,7 +155,5 @@ async fn handle(incoming: IncomingSession, cfg: FrameCfg, meta: Arc<StreamMeta>)
         }
     }
 
-    let _ = stream.flush().await;
-    println!("- browser {peer} disconnected");
     Ok(())
 }

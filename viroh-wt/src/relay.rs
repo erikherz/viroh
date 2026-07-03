@@ -1,24 +1,20 @@
 //! viroh-relay — **Type B**: a self-hosted relay that lets browsers watch a viroh
-//! sender that is behind NAT (a DHCP camera / IoT device). The sender dials the
-//! relay over iroh; the browser connects to the relay over WebTransport.
+//! sender behind NAT (a DHCP camera / IoT device). The sender dials the relay over
+//! iroh; the browser connects to the relay over WebTransport.
 //!
-//! This runs on the **customer's** box, with the **customer's own** Let's Encrypt
-//! cert — there is no Vivoh-operated service in the path. The relay only forwards
-//! the already-encrypted iroh stream's frames; it is the single point the customer
-//! themselves controls. See `docs/browser-transport.md`.
+//! Runs on the **customer's** box with the **customer's own** Let's Encrypt cert —
+//! no Vivoh-operated service in the path. Built on `web-transport-quinn` (MoQ stack).
 //!
 //! Browser URL: `https://<relay-host>:<port>/watch/<sender-node-id>`
 
+use std::net::{Ipv6Addr, SocketAddr};
 use std::str::FromStr;
 use std::sync::Arc;
 
 use anyhow::{anyhow, Context, Result};
-use base64::Engine;
 use clap::Parser;
 use iroh::{endpoint::presets, Endpoint, EndpointId};
-use tokio::io::AsyncWriteExt;
-use wtransport::endpoint::IncomingSession;
-use wtransport::{Endpoint as WtEndpoint, Identity, ServerConfig};
+use web_transport_quinn::{Request, ServerBuilder};
 
 use viroh::{read_frame, read_meta, ALPN};
 
@@ -28,8 +24,8 @@ struct Args {
     /// UDP port for browser WebTransport (HTTP/3).
     #[arg(long, default_value_t = 4433)]
     port: u16,
-    /// Path to TLS fullchain PEM (e.g. Let's Encrypt fullchain.pem). If omitted,
-    /// a self-signed cert is generated and its hash printed (local testing only).
+    /// Path to TLS fullchain PEM (e.g. Let's Encrypt fullchain.pem). If omitted, a
+    /// self-signed cert is generated and its hash printed (local testing only).
     #[arg(long)]
     cert: Option<String>,
     /// Path to TLS private key PEM (e.g. Let's Encrypt privkey.pem).
@@ -51,68 +47,57 @@ async fn main() -> Result<()> {
 
     let args = Args::parse();
 
-    // iroh client used to dial senders by node id. Relay-only iroh is fine here —
-    // the relay just needs to reach the sender over the iroh network.
+    // iroh client used to dial senders by node id. Relay-only iroh is fine here.
     let iroh_ep = Endpoint::builder(presets::N0).bind().await?;
     iroh_ep.online().await;
     let iroh_ep = Arc::new(iroh_ep);
 
-    let identity = match (&args.cert, &args.key) {
-        (Some(cert), Some(key)) => Identity::load_pemfiles(cert, key)
-            .await
-            .with_context(|| format!("loading TLS cert {cert} / key {key}"))?,
+    let (chain, key) = match (&args.cert, &args.key) {
+        (Some(cert), Some(key)) => viroh_wt::load_pem(cert, key)?,
         _ => {
-            let id = Identity::self_signed(&args.sans).context("self-signed identity")?;
-            let hash = id.certificate_chain().as_slice()[0].hash();
-            let b64 = base64::engine::general_purpose::STANDARD.encode(hash.as_ref());
-            println!("  (no --cert given) using SELF-SIGNED cert; browser certhash: {b64}");
-            id
+            let id = viroh_wt::self_signed(&args.sans)?;
+            println!("  (no --cert given) using SELF-SIGNED cert; browser certhash: {}", id.hash_b64);
+            (id.chain, id.key)
         }
     };
 
-    let config = ServerConfig::builder()
-        .with_bind_default(args.port)
-        .with_identity(identity)
-        .build();
-    let server = WtEndpoint::server(config).context("starting WebTransport endpoint")?;
+    let mut server = ServerBuilder::new()
+        .with_addr(SocketAddr::from((Ipv6Addr::UNSPECIFIED, args.port)))
+        .with_certificate(chain, key)
+        .context("configuring WebTransport server certificate")?;
 
     println!("viroh-relay ready (Type B: self-hosted, no external service in the path).");
-    println!("  listen : udp/{} (HTTP/3 WebTransport)", args.port);
+    println!("  listen : udp/{} (HTTP/3 WebTransport, web-transport-quinn)", args.port);
     println!("  browse : https://<this-host>:{}/watch/<sender-node-id>", args.port);
     println!("  NOTE   : open this UDP port to the internet (AWS security group etc.).");
     println!();
     println!("Waiting for browsers (Ctrl-C to quit)...");
 
-    loop {
-        let incoming = server.accept().await;
+    while let Some(request) = server.accept().await {
         let iroh_ep = iroh_ep.clone();
         tokio::spawn(async move {
-            if let Err(e) = handle(incoming, iroh_ep).await {
+            if let Err(e) = handle(request, iroh_ep).await {
                 eprintln!("- session ended: {e}");
             }
         });
     }
+
+    Ok(())
 }
 
 /// Bridges one browser session to the sender named in its request path.
-async fn handle(incoming: IncomingSession, iroh_ep: Arc<Endpoint>) -> Result<()> {
-    let request = incoming.await?;
-
+async fn handle(request: Request, iroh_ep: Arc<Endpoint>) -> Result<()> {
     // Path is like `/watch/<node_id>`; take the last non-empty segment.
-    let path = request.path().to_string();
+    let path = request.url.path().to_string();
     let node_id = path
-        .split('?')
-        .next()
-        .unwrap_or("")
         .rsplit('/')
         .find(|s| !s.is_empty())
         .unwrap_or("");
     let id = EndpointId::from_str(node_id)
         .map_err(|_| anyhow!("bad or missing sender node id in path {path:?}"))?;
 
-    let conn = request.accept().await?;
-    let peer = conn.remote_address();
-    println!("+ browser {peer} -> sender {id}");
+    let session = request.ok().await?;
+    println!("+ browser -> sender {id}");
 
     // Dial the sender over iroh and read its metadata + frames.
     let sender_conn = iroh_ep
@@ -123,8 +108,7 @@ async fn handle(incoming: IncomingSession, iroh_ep: Arc<Endpoint>) -> Result<()>
     let meta = read_meta(&mut recv).await?;
 
     // Open a WebTransport stream to the browser and replay the same wire protocol.
-    let opening = conn.open_uni().await?;
-    let mut out = opening.await?;
+    let mut out = session.open_uni().await?;
     viroh::write_meta(&mut out, &meta).await?;
 
     while let Some(frame) = read_frame(&mut recv).await? {
@@ -133,7 +117,6 @@ async fn handle(incoming: IncomingSession, iroh_ep: Arc<Endpoint>) -> Result<()>
         }
     }
 
-    let _ = out.flush().await;
-    println!("- browser {peer} disconnected");
+    println!("- browser (sender {id}) disconnected");
     Ok(())
 }
