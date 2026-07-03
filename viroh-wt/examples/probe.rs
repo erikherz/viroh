@@ -18,9 +18,10 @@ use viroh::{read_frame, read_meta};
 struct Args {
     /// WebTransport URL, e.g. https://localhost:4433 (append /watch/<id> for a relay).
     url: String,
-    /// base64 SHA-256 of the server cert (printed by viroh-wt-sender as `certhash`).
+    /// base64 SHA-256 of the server cert (printed by viroh-wt-sender as `certhash`),
+    /// for a self-signed sender/relay. Omit to validate a real CA cert via system roots.
     #[arg(long)]
-    hash: String,
+    hash: Option<String>,
     /// Number of frames to read before exiting.
     #[arg(long, default_value_t = 5)]
     frames: usize,
@@ -30,13 +31,19 @@ struct Args {
 async fn main() -> Result<()> {
     let args = Args::parse();
 
-    let hash = base64::engine::general_purpose::STANDARD
-        .decode(&args.hash)
-        .context("hash is not valid base64")?;
-
-    let client = ClientBuilder::new()
-        .with_server_certificate_hashes(vec![hash])
-        .context("configuring client cert pin")?;
+    let client = match &args.hash {
+        Some(h) => {
+            let hash = base64::engine::general_purpose::STANDARD
+                .decode(h)
+                .context("hash is not valid base64")?;
+            ClientBuilder::new()
+                .with_server_certificate_hashes(vec![hash])
+                .context("configuring client cert pin")?
+        }
+        None => ClientBuilder::new()
+            .with_system_roots()
+            .context("configuring system-root cert validation")?,
+    };
 
     let url = Url::parse(&args.url).context("invalid URL")?;
     let session = client
