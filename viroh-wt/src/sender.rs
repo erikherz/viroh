@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use clap::Parser;
 use tokio::time::sleep;
-use web_transport_quinn::{ServerBuilder, Session};
+use web_transport_quinn::Session;
 
 use viroh::{video, video::TimecodeSource, StreamMeta, FPS, HEIGHT, WIDTH};
 
@@ -80,10 +80,12 @@ async fn main() -> Result<()> {
         fps: args.fps,
     });
 
-    let mut server = ServerBuilder::new()
-        .with_addr(SocketAddr::from((Ipv6Addr::UNSPECIFIED, args.port)))
-        .with_certificate(id.chain, id.key)
-        .context("configuring WebTransport server certificate")?;
+    let endpoint = viroh_wt::wt_server_endpoint(
+        SocketAddr::from((Ipv6Addr::UNSPECIFIED, args.port)),
+        id.chain,
+        id.key,
+    )
+    .context("starting WebTransport endpoint")?;
 
     let host = args.sans.first().cloned().unwrap_or_else(|| "localhost".into());
     println!("viroh WebTransport sender ready (Type A: direct, no relay).");
@@ -104,19 +106,27 @@ async fn main() -> Result<()> {
     println!();
     println!("Waiting for browsers (Ctrl-C to quit)...");
 
-    while let Some(request) = server.accept().await {
+    while let Some(incoming) = endpoint.accept().await {
         let meta = meta.clone();
         tokio::spawn(async move {
-            match request.ok().await {
-                Ok(session) => {
-                    println!("+ browser connected");
-                    if let Err(e) = serve(session, cfg, meta).await {
-                        println!("- browser ended: {e}");
-                    } else {
-                        println!("- browser disconnected");
+            let session = match viroh_wt::wt_accept(incoming).await {
+                Ok(request) => match request.ok().await {
+                    Ok(session) => session,
+                    Err(e) => {
+                        eprintln!("- session rejected: {e}");
+                        return;
                     }
+                },
+                Err(e) => {
+                    eprintln!("- accept failed: {e}");
+                    return;
                 }
-                Err(e) => eprintln!("- session rejected: {e}"),
+            };
+            println!("+ browser connected");
+            if let Err(e) = serve(session, cfg, meta).await {
+                println!("- browser ended: {e}");
+            } else {
+                println!("- browser disconnected");
             }
         });
     }

@@ -14,7 +14,7 @@ use std::sync::Arc;
 use anyhow::{anyhow, Context, Result};
 use clap::Parser;
 use iroh::{endpoint::presets, Endpoint, EndpointId};
-use web_transport_quinn::{Request, ServerBuilder};
+use web_transport_quinn::Request;
 
 use viroh::{read_frame, read_meta, ALPN};
 
@@ -61,10 +61,12 @@ async fn main() -> Result<()> {
         }
     };
 
-    let mut server = ServerBuilder::new()
-        .with_addr(SocketAddr::from((Ipv6Addr::UNSPECIFIED, args.port)))
-        .with_certificate(chain, key)
-        .context("configuring WebTransport server certificate")?;
+    let endpoint = viroh_wt::wt_server_endpoint(
+        SocketAddr::from((Ipv6Addr::UNSPECIFIED, args.port)),
+        chain,
+        key,
+    )
+    .context("starting WebTransport endpoint")?;
 
     println!("viroh-relay ready (Type B: self-hosted, no external service in the path).");
     println!("  listen : udp/{} (HTTP/3 WebTransport, web-transport-quinn)", args.port);
@@ -73,9 +75,16 @@ async fn main() -> Result<()> {
     println!();
     println!("Waiting for browsers (Ctrl-C to quit)...");
 
-    while let Some(request) = server.accept().await {
+    while let Some(incoming) = endpoint.accept().await {
         let iroh_ep = iroh_ep.clone();
         tokio::spawn(async move {
+            let request = match viroh_wt::wt_accept(incoming).await {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("- accept failed: {e}");
+                    return;
+                }
+            };
             if let Err(e) = handle(request, iroh_ep).await {
                 eprintln!("- session ended: {e}");
             }
