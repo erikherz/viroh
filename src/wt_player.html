@@ -21,6 +21,11 @@
   #status { color: #8b949e; }
   #status.err { color: #f85149; }
   #status.live { color: #58ff8c; }
+  #log { margin: 0; padding: 8px 14px; max-height: 40vh; overflow: auto;
+         border-top: 1px solid #21262d; background: #0b0f14; color: #9aa4ad;
+         white-space: pre-wrap; word-break: break-all; font-size: 12px; }
+  #log .e { color: #f85149; }
+  #log .k { color: #58ff8c; }
 </style>
 </head>
 <body>
@@ -33,11 +38,9 @@
 <main>
   <canvas id="v" width="640" height="480"></canvas>
 </main>
+<pre id="log"></pre>
 <script>
-// Query params:
-//   url  = WebTransport URL, e.g. https://host:4433  (Type A direct)
-//          or https://relay-host:4433/watch/<node_id>  (Type B relay)
-//   hash = base64 SHA-256 of a self-signed cert (Type A only; omit for LE certs)
+const BUILD = "2026-07-03c-logging";
 const q = new URLSearchParams(location.search);
 const url = q.get("url");
 const hashB64 = q.get("hash");
@@ -46,11 +49,38 @@ const statusEl = document.getElementById("status");
 const metaEl = document.getElementById("meta");
 const canvas = document.getElementById("v");
 const ctx = canvas.getContext("2d");
+const logEl = document.getElementById("log");
 
+const t0 = performance.now();
+function ms() { return "+" + Math.round(performance.now() - t0) + "ms"; }
+function log(msg, cls) {
+  const line = "[wt " + ms() + "] " + msg;
+  console.log(line);
+  const span = document.createElement("span");
+  if (cls) span.className = cls;
+  span.textContent = line + "\n";
+  logEl.appendChild(span);
+  logEl.scrollTop = logEl.scrollHeight;
+}
 function setStatus(t, cls) { statusEl.textContent = t; statusEl.className = cls || ""; }
+
+// Dump every useful property of a (WebTransport)Error.
+function describeError(e) {
+  const out = {};
+  try { out.name = e && e.name; } catch (_) {}
+  try { out.message = e && e.message; } catch (_) {}
+  try { out.source = e && e.source; } catch (_) {}                 // "session" | "stream"
+  try { out.streamErrorCode = e && e.streamErrorCode; } catch (_) {}
+  try { out.constructor = e && e.constructor && e.constructor.name; } catch (_) {}
+  try {
+    for (const k of Object.getOwnPropertyNames(e || {})) {
+      if (!(k in out)) { try { out[k] = e[k]; } catch (_) {} }
+    }
+  } catch (_) {}
+  return out;
+}
+
 function b64ToBytes(b64) {
-  // A `+` in the query string decodes to a space; also accept base64url. Normalize
-  // back to standard base64 and re-pad before decoding.
   b64 = b64.replace(/ /g, "+").replace(/-/g, "+").replace(/_/g, "/");
   while (b64.length % 4) b64 += "=";
   const bin = atob(b64);
@@ -65,8 +95,6 @@ function concat(a, b) {
 }
 
 async function drawJpeg(bytes) {
-  // Motion-JPEG frames are standalone JPEGs; VideoDecoder has no mjpeg codec,
-  // so decode each with ImageDecoder and paint to canvas.
   try {
     const dec = new ImageDecoder({ data: bytes, type: "image/jpeg" });
     const { image } = await dec.decode();
@@ -78,42 +106,78 @@ async function drawJpeg(bytes) {
     image.close();
     dec.close();
   } catch (e) {
-    // Drop a corrupt frame rather than tear down the stream.
+    log("frame decode error: " + (e && e.message), "e");
   }
 }
 
 async function run() {
-  if (!url) { setStatus("missing ?url=", "err"); return; }
+  log("player build " + BUILD, "k");
+  log("userAgent: " + navigator.userAgent);
+  log("WebTransport available: " + (typeof WebTransport !== "undefined"));
+  log("ImageDecoder available: " + (typeof ImageDecoder !== "undefined"));
+  log("url = " + url);
+
+  if (!url) { setStatus("missing ?url=", "err"); log("missing ?url", "e"); return; }
   if (typeof WebTransport === "undefined") {
-    setStatus("this browser has no WebTransport", "err"); return;
+    setStatus("no WebTransport", "err"); log("WebTransport undefined", "e"); return;
   }
 
   const opts = {};
   if (hashB64) {
-    opts.serverCertificateHashes = [
-      { algorithm: "sha-256", value: b64ToBytes(hashB64).buffer },
-    ];
+    const bytes = b64ToBytes(hashB64);
+    log("serverCertificateHashes: sha-256, " + bytes.length + " bytes (expect 32)");
+    opts.serverCertificateHashes = [{ algorithm: "sha-256", value: bytes.buffer }];
+  } else {
+    log("no ?hash — expecting a CA-trusted cert");
   }
 
   let wt;
   try {
+    log("constructing WebTransport…");
     wt = new WebTransport(url, opts);
-    await wt.ready;
+    log("constructed; awaiting .ready");
   } catch (e) {
-    setStatus("connect failed: " + e, "err");
-    setTimeout(run, 2000);
+    log("CONSTRUCTOR threw: " + JSON.stringify(describeError(e)), "e");
+    setStatus("constructor error", "err");
     return;
   }
-  setStatus("connected — waiting for video…");
 
-  // The sender/relay opens a unidirectional stream toward us.
-  const incoming = wt.incomingUnidirectionalStreams.getReader();
-  const { value: stream, done } = await incoming.read();
-  if (done || !stream) { setStatus("no stream", "err"); setTimeout(run, 2000); return; }
+  // .closed usually carries a more specific reason than .ready's rejection.
+  wt.closed
+    .then((info) => log("wt.closed RESOLVED: " + JSON.stringify(info)))
+    .catch((e) => log("wt.closed REJECTED: " + JSON.stringify(describeError(e)), "e"));
+
+  try {
+    await wt.ready;
+    log("wt.ready RESOLVED — session established", "k");
+    setStatus("connected — waiting for video…");
+  } catch (e) {
+    log("wt.ready REJECTED: " + JSON.stringify(describeError(e)), "e");
+    setStatus("handshake failed (see log)", "err");
+    // don't hammer-reconnect while debugging; retry once after 4s
+    setTimeout(run, 4000);
+    return;
+  }
+
+  let stream;
+  try {
+    log("awaiting first incoming unidirectional stream…");
+    const incoming = wt.incomingUnidirectionalStreams.getReader();
+    const r = await incoming.read();
+    stream = r.value;
+    if (r.done || !stream) { log("no incoming stream (done)", "e"); setStatus("no stream", "err"); return; }
+    log("got incoming stream", "k");
+  } catch (e) {
+    log("incoming-stream error: " + JSON.stringify(describeError(e)), "e");
+    setStatus("stream error", "err");
+    setTimeout(run, 4000);
+    return;
+  }
 
   const reader = stream.getReader();
   let buf = new Uint8Array(0);
   let sawMeta = false;
+  let frames = 0;
 
   async function fill(n) {
     while (buf.length < n) {
@@ -126,29 +190,33 @@ async function run() {
 
   try {
     while (true) {
-      if (!(await fill(4))) break;                       // [u32 big-endian len]
+      if (!(await fill(4))) { log("stream ended (header)"); break; }
       const len = new DataView(buf.buffer, buf.byteOffset, 4).getUint32(0, false);
-      if (!(await fill(4 + len))) break;                 // [payload]
+      if (!(await fill(4 + len))) { log("stream ended (payload)"); break; }
       const payload = buf.slice(4, 4 + len);
       buf = buf.slice(4 + len);
 
       if (!sawMeta) {
-        sawMeta = true;                                  // first record = StreamMeta JSON
+        sawMeta = true;
         try {
           const m = JSON.parse(new TextDecoder().decode(payload));
           metaEl.textContent = `${m.name} · ${m.width}×${m.height} @ ${m.fps}fps`;
+          log("META: " + JSON.stringify(m), "k");
           setStatus("live", "live");
-        } catch (e) { setStatus("live", "live"); }
+        } catch (e) { log("meta parse error: " + e, "e"); setStatus("live", "live"); }
         continue;
       }
       await drawJpeg(payload);
+      frames++;
+      if (frames === 1 || frames % 30 === 0) log("frame " + frames + " (" + payload.length + " bytes)");
     }
   } catch (e) {
-    // stream error — fall through to reconnect
+    log("read loop error: " + JSON.stringify(describeError(e)), "e");
   }
 
   setStatus("stream ended — reconnecting…", "err");
-  setTimeout(run, 2000);
+  log("read loop ended after " + frames + " frames");
+  setTimeout(run, 4000);
 }
 
 run();
