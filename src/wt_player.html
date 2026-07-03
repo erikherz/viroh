@@ -40,7 +40,7 @@
 </main>
 <pre id="log"></pre>
 <script>
-const BUILD = "2026-07-03d-bidi";
+const BUILD = "2026-07-03e-latest";
 const q = new URLSearchParams(location.search);
 const url = q.get("url");
 const hashB64 = q.get("hash");
@@ -178,7 +178,9 @@ async function run() {
   }
   let buf = new Uint8Array(0);
   let sawMeta = false;
-  let frames = 0;
+  let received = 0, drawn = 0;
+  let latest = null;      // freshest undrawn JPEG; stale frames are dropped
+  let streaming = true;
 
   async function fill(n) {
     while (buf.length < n) {
@@ -188,6 +190,24 @@ async function run() {
     }
     return true;
   }
+
+  // Decode/draw is decoupled from the network read: always render the FRESHEST
+  // frame and drop any that piled up while we were decoding. Keeps latency bounded
+  // and playback smooth when a link (e.g. an iroh-relayed hop) can't sustain full fps.
+  async function renderLoop() {
+    while (streaming) {
+      if (latest) {
+        const bytes = latest; latest = null;
+        await drawJpeg(bytes);
+        drawn++;
+        if (drawn === 1 || drawn % 30 === 0)
+          log("drawn " + drawn + " (recv " + received + ", dropped " + (received - drawn) + ")");
+      } else {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+    }
+  }
+  renderLoop();
 
   try {
     while (true) {
@@ -207,16 +227,18 @@ async function run() {
         } catch (e) { log("meta parse error: " + e, "e"); setStatus("live", "live"); }
         continue;
       }
-      await drawJpeg(payload);
-      frames++;
-      if (frames === 1 || frames % 30 === 0) log("frame " + frames + " (" + payload.length + " bytes)");
+      // Live stream: keep only the newest frame. If the renderer hasn't drawn the
+      // previous one yet, it's already stale — drop it rather than build a backlog.
+      latest = payload;
+      received++;
     }
   } catch (e) {
     log("read loop error: " + JSON.stringify(describeError(e)), "e");
   }
 
+  streaming = false;
   setStatus("stream ended — reconnecting…", "err");
-  log("read loop ended after " + frames + " frames");
+  log("read loop ended (recv " + received + ", drawn " + drawn + ")");
   setTimeout(run, 4000);
 }
 
