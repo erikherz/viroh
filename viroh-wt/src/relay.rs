@@ -116,8 +116,10 @@ async fn handle(request: Request, iroh_ep: Arc<Endpoint>) -> Result<()> {
     let mut recv = sender_conn.accept_uni().await?;
     let meta = read_meta(&mut recv).await?;
 
-    // Open a WebTransport stream to the browser and replay the same wire protocol.
-    let mut out = session.open_uni().await?;
+    // The browser opens a bidirectional stream once its session is ready; we write
+    // the replayed wire protocol to our send half. (Server-initiated streams get
+    // buffered pre-handshake by Chrome and kill the session — see sender.rs.)
+    let (mut out, _recv) = session.accept_bi().await?;
     viroh::write_meta(&mut out, &meta).await?;
 
     while let Some(frame) = read_frame(&mut recv).await? {

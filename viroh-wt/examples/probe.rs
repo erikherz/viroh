@@ -45,7 +45,8 @@ async fn main() -> Result<()> {
         .with_context(|| format!("connecting to {}", args.url))?;
     println!("connected to {}", args.url);
 
-    let mut recv = session.accept_uni().await?;
+    // Like the browser: open a bidirectional stream; the server writes video to it.
+    let (mut _send, mut recv) = session.open_bi().await?;
     let meta = read_meta(&mut recv).await?;
     println!(
         "meta: name={} {}x{} @ {}fps ({})",

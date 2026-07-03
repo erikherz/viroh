@@ -40,7 +40,7 @@
 </main>
 <pre id="log"></pre>
 <script>
-const BUILD = "2026-07-03c-logging";
+const BUILD = "2026-07-03d-bidi";
 const q = new URLSearchParams(location.search);
 const url = q.get("url");
 const hashB64 = q.get("hash");
@@ -159,22 +159,23 @@ async function run() {
     return;
   }
 
-  let stream;
+  // The BROWSER opens the stream (not the server). A WebTransport stream can only
+  // be created after wt.ready, so this guarantees the session is fully established
+  // before any video flows. If the server pushed a stream first (server-initiated),
+  // Chrome buffers it pre-handshake, trips WEBTRANSPORT_BUFFERED_STREAMS_LIMIT, and
+  // kills the session with "Opening handshake failed" ~4s later.
+  let reader;
   try {
-    log("awaiting first incoming unidirectional stream…");
-    const incoming = wt.incomingUnidirectionalStreams.getReader();
-    const r = await incoming.read();
-    stream = r.value;
-    if (r.done || !stream) { log("no incoming stream (done)", "e"); setStatus("no stream", "err"); return; }
-    log("got incoming stream", "k");
+    log("opening bidirectional stream (browser-initiated → session is ready before server pushes)…");
+    const stream = await wt.createBidirectionalStream();
+    reader = stream.readable.getReader();
+    log("bidi stream open", "k");
   } catch (e) {
-    log("incoming-stream error: " + JSON.stringify(describeError(e)), "e");
+    log("bidi-stream error: " + JSON.stringify(describeError(e)), "e");
     setStatus("stream error", "err");
     setTimeout(run, 4000);
     return;
   }
-
-  const reader = stream.getReader();
   let buf = new Uint8Array(0);
   let sawMeta = false;
   let frames = 0;

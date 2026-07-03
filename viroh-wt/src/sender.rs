@@ -161,8 +161,12 @@ async fn main() -> Result<()> {
 
 /// Streams metadata then synthetic frames to one browser until it goes away.
 async fn serve(session: Session, cfg: FrameCfg, meta: Arc<StreamMeta>) -> Result<()> {
-    // Server-initiated unidirectional stream carries the video to the browser.
-    let mut send = session.open_uni().await?;
+    // The BROWSER opens a bidirectional stream once its WebTransport session is
+    // fully established; we write video to our send half. Opening a *server*-initiated
+    // stream here instead makes Chrome buffer it before the handshake completes,
+    // trip WEBTRANSPORT_BUFFERED_STREAMS_LIMIT, and fail with "Opening handshake
+    // failed" ~4s later. moq-relay works because its data flow is client-initiated.
+    let (mut send, _recv) = session.accept_bi().await?;
 
     // Reuse the exact viroh wire protocol: StreamMeta then [u32 len][jpeg] frames.
     viroh::write_meta(&mut send, &meta).await?;
