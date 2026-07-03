@@ -247,43 +247,56 @@ sudo ./target/release/viroh-fleet \
 
 The `viroh-wt` crate adds browser playback that **keeps Vivoh out of the video
 path** — the pixels go device→browser (or device→*your* relay→browser) and nothing
-else sees them. Two sender types cover the two networking cases (design details in
+else sees them. Verified in Chrome 148. Two sender types cover the two networking
+cases (design + the peer-to-peer NAT-traversal story in
 [`docs/browser-transport.md`](docs/browser-transport.md)):
 
-**Type A — public-IP sender, direct to the browser.** The sender is its own
-WebTransport server; the browser pins its self-signed cert. No relay, no gateway.
+**Type A — publicly-reachable sender, direct to the browser.** The sender is its own
+WebTransport server. No relay, no gateway.
 
 ```sh
-# on a reachable host (public IP / forwarded port). --san must match what the
-# browser dials (DNS name or IP).
+# Real cert (browser validates normally, no hash needed):
+viroh-wt-sender --port 4433 --san server.viroh.net \
+  --cert /etc/letsencrypt/live/server.viroh.net/fullchain.pem \
+  --key  /etc/letsencrypt/live/server.viroh.net/privkey.pem
+#   ... open:  https://server.viroh.net:8443/wt?url=https://server.viroh.net:4433
+
+# Or self-signed, pinned by the browser (no cert needed):
 viroh-wt-sender --port 4433 --san server.viroh.net
-#   ... prints:  url = https://server.viroh.net:4433
-#                certhash = <base64 sha-256>   (the browser pins this)
-
-# open the player (served over HTTPS by the fleet so it's a secure context):
-#   https://server.viroh.net:8443/wt?url=https://server.viroh.net:4433&hash=<certhash>
+#   ... prints certhash; open with &hash=<certhash> appended to the url above.
 ```
 
-**Type B — NAT'd sender (DHCP camera / IoT), via your own relay.** The sender dials
-out over iroh to a relay *you* run, on *your* box, with *your* Let's Encrypt cert.
+**Type B — NAT'd sender (DHCP camera / IoT), via your own relay.** The sender just
+dials out over iroh; the relay reaches it **by node id**, holepunching a direct
+peer-to-peer path when it can (and falling back to relayed for symmetric NAT). The
+sender never needs its public IP, a forwarded port, or a cert — see the P2P section
+in the design doc. The relay logs which path it got (`RELAYED` vs `DIRECT`).
 
 ```sh
-# on your public relay box (e.g. directory.viroh.net):
-viroh-relay --port 4433 \
-  --cert /etc/letsencrypt/live/directory.viroh.net/fullchain.pem \
-  --key  /etc/letsencrypt/live/directory.viroh.net/privkey.pem
+# on your public relay box, homed on the same iroh relay your senders use:
+viroh-relay --port 4433 --san public.viroh.net \
+  --cert /etc/letsencrypt/live/public.viroh.net/fullchain.pem \
+  --key  /etc/letsencrypt/live/public.viroh.net/privkey.pem \
+  --relay-url https://server.viroh.net
 
-# the sender is an ordinary viroh sender behind NAT; browsers watch it at:
-#   https://directory.viroh.net:4433/watch/<sender-node-id>
+# browsers watch any NAT'd sender at:
+#   https://public.viroh.net:4433/watch/<sender-node-id>
 ```
+
+**From the fleet UI:** run `viroh-fleet` with `--wt-relay-url https://<relay>:4433`
+and each agent gets a **`watch (wt)`** button next to its MJPEG `watch` button.
 
 > **Ports:** WebTransport is HTTP/3 → **UDP**. The chosen UDP port must be open to
 > the browser (on AWS, add a UDP rule to the security group). WebTransport also
 > requires a secure context (HTTPS or localhost) for the player page.
 >
-> **Cert rotation (Type A):** browsers cap `serverCertificateHashes` certs at ~14
-> days, so `viroh-wt-sender` mints a fresh ECDSA cert each start; restart to rotate
-> and re-publish the hash.
+> **Live rendering:** the player is drop-to-latest — it always shows the freshest
+> frame and discards stale ones, so a slow/relayed link degrades gracefully rather
+> than lagging further behind.
+>
+> **Cert rotation (Type A self-signed):** browsers cap `serverCertificateHashes`
+> certs at ~14 days, so `viroh-wt-sender` mints a fresh ECDSA cert each start;
+> restart to rotate and re-publish the hash.
 
 ## Self-hosting your own iroh directory + relay
 
