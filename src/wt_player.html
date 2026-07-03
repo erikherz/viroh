@@ -1,0 +1,153 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>viroh · WebTransport player</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body { background: #000; color: #c9d1d9; display: flex; flex-direction: column;
+         font: 13px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; }
+  header { padding: 8px 14px; border-bottom: 1px solid #21262d; display: flex;
+           gap: 12px; align-items: center; background: #0d1117; }
+  h1 { font-size: 14px; margin: 0; color: #58ff8c; letter-spacing: 1px; }
+  .meta { color: #6e7681; word-break: break-all; }
+  main { flex: 1; display: flex; align-items: center; justify-content: center;
+         padding: 12px; overflow: hidden; }
+  canvas { max-width: 100%; max-height: 100%; image-rendering: pixelated;
+           border: 1px solid #21262d; border-radius: 6px; background: #000; }
+  #status { color: #8b949e; }
+  #status.err { color: #f85149; }
+  #status.live { color: #58ff8c; }
+</style>
+</head>
+<body>
+<header>
+  <h1>◧ viroh · wt</h1>
+  <span class="meta" id="meta"></span>
+  <span style="flex:1"></span>
+  <span id="status">connecting…</span>
+</header>
+<main>
+  <canvas id="v" width="640" height="480"></canvas>
+</main>
+<script>
+// Query params:
+//   url  = WebTransport URL, e.g. https://host:4433  (Type A direct)
+//          or https://relay-host:4433/watch/<node_id>  (Type B relay)
+//   hash = base64 SHA-256 of a self-signed cert (Type A only; omit for LE certs)
+const q = new URLSearchParams(location.search);
+const url = q.get("url");
+const hashB64 = q.get("hash");
+
+const statusEl = document.getElementById("status");
+const metaEl = document.getElementById("meta");
+const canvas = document.getElementById("v");
+const ctx = canvas.getContext("2d");
+
+function setStatus(t, cls) { statusEl.textContent = t; statusEl.className = cls || ""; }
+function b64ToBytes(b64) {
+  const bin = atob(b64);
+  const a = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) a[i] = bin.charCodeAt(i);
+  return a;
+}
+function concat(a, b) {
+  const c = new Uint8Array(a.length + b.length);
+  c.set(a, 0); c.set(b, a.length);
+  return c;
+}
+
+async function drawJpeg(bytes) {
+  // Motion-JPEG frames are standalone JPEGs; VideoDecoder has no mjpeg codec,
+  // so decode each with ImageDecoder and paint to canvas.
+  try {
+    const dec = new ImageDecoder({ data: bytes, type: "image/jpeg" });
+    const { image } = await dec.decode();
+    if (canvas.width !== image.displayWidth || canvas.height !== image.displayHeight) {
+      canvas.width = image.displayWidth;
+      canvas.height = image.displayHeight;
+    }
+    ctx.drawImage(image, 0, 0);
+    image.close();
+    dec.close();
+  } catch (e) {
+    // Drop a corrupt frame rather than tear down the stream.
+  }
+}
+
+async function run() {
+  if (!url) { setStatus("missing ?url=", "err"); return; }
+  if (typeof WebTransport === "undefined") {
+    setStatus("this browser has no WebTransport", "err"); return;
+  }
+
+  const opts = {};
+  if (hashB64) {
+    opts.serverCertificateHashes = [
+      { algorithm: "sha-256", value: b64ToBytes(hashB64).buffer },
+    ];
+  }
+
+  let wt;
+  try {
+    wt = new WebTransport(url, opts);
+    await wt.ready;
+  } catch (e) {
+    setStatus("connect failed: " + e, "err");
+    setTimeout(run, 2000);
+    return;
+  }
+  setStatus("connected — waiting for video…");
+
+  // The sender/relay opens a unidirectional stream toward us.
+  const incoming = wt.incomingUnidirectionalStreams.getReader();
+  const { value: stream, done } = await incoming.read();
+  if (done || !stream) { setStatus("no stream", "err"); setTimeout(run, 2000); return; }
+
+  const reader = stream.getReader();
+  let buf = new Uint8Array(0);
+  let sawMeta = false;
+
+  async function fill(n) {
+    while (buf.length < n) {
+      const { value, done } = await reader.read();
+      if (done) return false;
+      buf = concat(buf, value);
+    }
+    return true;
+  }
+
+  try {
+    while (true) {
+      if (!(await fill(4))) break;                       // [u32 big-endian len]
+      const len = new DataView(buf.buffer, buf.byteOffset, 4).getUint32(0, false);
+      if (!(await fill(4 + len))) break;                 // [payload]
+      const payload = buf.slice(4, 4 + len);
+      buf = buf.slice(4 + len);
+
+      if (!sawMeta) {
+        sawMeta = true;                                  // first record = StreamMeta JSON
+        try {
+          const m = JSON.parse(new TextDecoder().decode(payload));
+          metaEl.textContent = `${m.name} · ${m.width}×${m.height} @ ${m.fps}fps`;
+          setStatus("live", "live");
+        } catch (e) { setStatus("live", "live"); }
+        continue;
+      }
+      await drawJpeg(payload);
+    }
+  } catch (e) {
+    // stream error — fall through to reconnect
+  }
+
+  setStatus("stream ended — reconnecting…", "err");
+  setTimeout(run, 2000);
+}
+
+run();
+</script>
+</body>
+</html>

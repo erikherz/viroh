@@ -24,6 +24,12 @@ axum-server = { version = "0.7", features = ["tls-rustls"] }
 rustls = { version = "0.23", features = ["ring"] }
 async-stream = "0.3"
 
+# The WebTransport sender + self-hosted relay live in their own workspace member
+# so `wtransport`'s dependency tree stays out of the core iroh binaries.
+[workspace]
+members = ["viroh-wt"]
+resolver = "2"
+
 [lib]
 name = "viroh"
 path = "src/lib.rs"

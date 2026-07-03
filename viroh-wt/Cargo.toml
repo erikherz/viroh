@@ -1,0 +1,24 @@
+[package]
+name = "viroh-wt"
+version = "0.1.0"
+edition = "2021"
+description = "WebTransport-direct sender and self-hosted relay for viroh browser playback"
+
+[dependencies]
+viroh = { path = ".." }
+wtransport = { version = "0.7", features = ["self-signed"] }
+iroh = "1.0"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util", "time", "signal", "sync"] }
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+base64 = "0.22"
+chrono = { version = "0.4" }
+
+[[bin]]
+name = "viroh-wt-sender"
+path = "src/sender.rs"
+
+[[bin]]
+name = "viroh-relay"
+path = "src/relay.rs"
