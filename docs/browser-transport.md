@@ -1,233 +1,164 @@
-# Browser-native transport & decode — design exploration
+# Browser transport architecture — WebTransport-direct + self-hosted relay
 
-> Status: **exploration / parked.** No code written yet. This captures the design
-> space for getting viroh video into a browser *without* today's HTTP-multipart
-> bridge, and without MoQ. Written 2026-07-01.
+> Status: **active build.** Supersedes the earlier "parked / exploration" draft.
+> Updated 2026-07-03. This doc is the design of record for how a browser watches a
+> viroh sender, and the guiding principle is: **no Vivoh-operated service is ever
+> in the video path.** Customers own the only box that can see or relay their
+> frames. There is nothing external to fail, meter, subpoena, or MITM.
 
-## Why this exists
+## The thesis
 
-Today the browser watches a sender via a Rust **gateway** (`src/bin/fleet.rs`,
-`source_stream`) that dials the sender over iroh, reads the Motion-JPEG frames,
-and re-emits them as HTTP `multipart/x-mixed-replace` into a plain `<img>`. That
-works everywhere with zero client code, but it's not browser-native transport,
-there's no hardware decode, and each frame is a full JPEG (~10 Mbps).
+A sender should be able to be a random DHCP device — a security camera, an IoT
+sensor, a laptop — and someone should be able to watch its live video **in a
+browser** without the pixels ever transiting a service Vivoh runs. Two things make
+that true:
 
-This doc explores two better paths, and the decode/framing choices that apply to
-both.
+1. **Direct when possible.** If the sender is reachable (public IP, or a port the
+   customer controls), the browser speaks **WebTransport (HTTP/3 / QUIC)** *straight
+   to the sender*. No relay, no gateway, end-to-end between browser and device.
+2. **Customer-owned relay when not.** If the sender is behind NAT (the DHCP camera
+   case), the customer runs **`viroh-relay`** — open-source Rust, on a box they
+   control, with their own Let's Encrypt certs — and *that* relays. Still no Vivoh
+   service in the path; the trust boundary is the customer's own infrastructure.
 
-## Two independent axes
+Contrast with a relay-as-a-service: there, every customer's frames cross Vivoh's
+servers (failure point, cost center, and a party that *could* MITM). Shipping the
+relay as software the customer runs removes Vivoh from the trust equation entirely.
+That's the product distinction.
 
-1. **The pipe** — how bytes reach the browser: HTTP multipart (today),
-   **WebTransport**, or **actual iroh compiled to WASM**.
-2. **Decode/render** — how the browser turns bytes into pixels: **WebCodecs**
-   (`VideoDecoder`) or `ImageDecoder`, painted to `<canvas>`.
+## The two sender types
 
-You can mix and match. **MoQ** is just one opinionated app-protocol on top of
-WebTransport; we skip it and keep viroh's own framing.
-
-## Hard truth: "iroh in browser JavaScript"
-
-- You **cannot** hand-reimplement iroh in JS. It's a large Rust codebase (QUIC via
-  `quinn`, relay protocol, pkarr/DNS discovery, raw-key TLS, hole-punching).
-- "iroh in the browser" realistically means **iroh compiled to WASM**
-  (`wasm32-unknown-unknown`) + a thin `wasm-bindgen` JS wrapper. n0 has been
-  building this.
-- Two constraints shape it:
-  1. **No UDP / no hole-punching in browsers** → a browser iroh node reaches
-     peers **only through a relay** (which we self-host at `server.viroh.net`).
-  2. That relay transport in-browser is a **WebSocket** (and increasingly
-     **WebTransport**) to the relay.
-- Upshot: a browser CAN be a real iroh endpoint that dials the sender's node id,
-  negotiates ALPN `viroh/mjpeg/1`, `accept_uni()`, and reads our exact
-  `[u32 len][payload]` frames — end-to-end encrypted, relayed through our infra.
-  Same logic as the CLI receiver, compiled to WASM.
-
-## Path A — WebTransport gateway + WebCodecs (pragmatic, ship-first)
-
-Evolve the gateway: keep speaking iroh to the sender, but replace HTTP-multipart
-with **WebTransport** (HTTP/3 / QUIC, native in Chrome). The wire framing stays
-identical, so the browser parser is a near-1:1 port of the CLI receiver.
+### Type A — public-IP sender → direct WebTransport
 
 ```
-sender ──iroh/QUIC (viroh/mjpeg/1)──▶ gateway (Rust: iroh client + WebTransport server)
-                                         │  reads meta + frames
-                                         ▼
-browser ◀── WebTransport uni-stream, SAME [u32 len][payload] framing
-         └─▶ WebCodecs / ImageDecoder ─▶ <canvas>
+Browser ──WebTransport / QUIC (direct, E2E)──▶ Sender (public IP)
+         serverCertificateHashes pins the sender's cert; no CA, no MITM
 ```
 
-### Browser client (JS sketch)
+- The sender runs a **WebTransport server** (`wtransport`) on a UDP port and serves
+  the existing viroh wire protocol (`StreamMeta` + `[u32 len][jpeg]` frames — see
+  `src/lib.rs`) over a WebTransport stream.
+- Browser connects with `new WebTransport(url, { serverCertificateHashes: [...] })`,
+  reads frames, decodes each JPEG with `ImageDecoder`, paints `<canvas>`.
+- **No relay, no gateway.** The pixels go device→browser and nothing else sees them.
+- This is `viroh-wt-sender` in the `viroh-wt` crate, and the `?wt=1` player page.
 
-```js
-const wt = new WebTransport('https://server.viroh.net:4443/watch/' + nodeId);
-await wt.ready;
-
-const reader = wt.incomingUnidirectionalStreams.getReader();
-const { value: stream } = await reader.read();
-const bytes = new ByteReader(stream.getReader());   // buffers arbitrary chunks, slices exact lengths
-
-const metaLen = await bytes.u32be();
-const meta = JSON.parse(new TextDecoder().decode(await bytes.exact(metaLen)));
-
-const ctx = document.querySelector('canvas').getContext('2d');
-for (;;) {
-  const len = await bytes.u32be();
-  const jpeg = await bytes.exact(len);
-  const bmp = await createImageBitmap(new Blob([jpeg], { type: 'image/jpeg' }));
-  ctx.drawImage(bmp, 0, 0, meta.width, meta.height);
-  bmp.close();
-}
-```
-
-`ByteReader` is the JS equivalent of Rust's `read_exact`.
-
-### Gateway (Rust sketch)
-
-Use `web-transport-quinn` (from `moq-dev/web-transport`) or the `wtransport`
-crate. Its `SendStream` implements `tokio::io::AsyncWrite`, so `write_meta` /
-`write_frame` from `src/lib.rs` are reusable verbatim:
-
-```rust
-let session = incoming.await?.accept().await?;   // WebTransport session from browser
-let mut send = session.open_uni().await?.await?; // uni stream browser reads
-write_meta(&mut send, &meta).await?;
-while let Some(jpeg) = read_frame(&mut iroh_recv).await? {
-    write_frame(&mut send, &jpeg).await?;        // identical framing, new pipe
-}
-```
-
-**Costs / gotchas:** needs a UDP port (e.g. 4443) opened in the security group and
-a valid TLS cert (our Let's Encrypt chain works; no `serverCertificateHashes`
-hack needed). Still a gateway, not P2P — but browser-native and a clean path to
-WebCodecs.
-
-## Path B — iroh-WASM in the browser + WebCodecs (the "real iroh in browser")
-
-No bespoke gateway. Compile a Rust receiver to WASM with iroh's browser support;
-the browser is a real iroh node reaching the sender **through our relay**.
+### Type B — private-IP sender → customer's viroh-relay
 
 ```
-sender ──iroh/QUIC──▶ relay (server.viroh.net) ◀──WS/WebTransport── browser (iroh-WASM)
-                                                                       │ accept_uni, read_frame
-                                                                       ▼ JPEG bytes → JS
-                                                             WebCodecs/ImageDecoder → <canvas>
+Sender (private/DHCP IoT) ──iroh QUIC (E2E)──▶ viroh-relay (customer box, public IP,
+                                                LE cert) ──WebTransport──▶ Browser
 ```
 
-```rust
-#[wasm_bindgen]
-pub async fn watch(node_id: String, on_frame: js_sys::Function) -> Result<(), JsValue> {
-    let ep = Endpoint::builder(presets::N0)
-        .relay_mode(RelayMode::Custom(relay_map("https://server.viroh.net")))
-        .bind().await?;                              // browser: relay transport, no UDP
-    let conn = ep.connect(EndpointId::from_str(&node_id)?, ALPN).await?;
-    let mut recv = conn.accept_uni().await?;
-    let _meta = read_meta(&mut recv).await?;         // same wire protocol!
-    while let Some(jpeg) = read_frame(&mut recv).await? {
-        on_frame.call1(&JsValue::NULL, &js_sys::Uint8Array::from(&jpeg[..])).ok();
-    }
-    Ok(())
-}
-```
+- The DHCP device can't accept inbound connections, so it **dials out** to the
+  customer's `viroh-relay` over iroh (relay-only iroh is fine — the device just
+  needs outbound UDP/443).
+- `viroh-relay` terminates browser **WebTransport** (real Let's Encrypt cert, so no
+  cert-hash dance needed) and bridges the frames from the iroh side.
+- The relay is **the customer's**, open-source, self-hosted. Vivoh operates nothing.
 
-JS glue just decodes + paints (same WebCodecs code as Path A). Discovery works
-too: the browser can resolve a node id against `directory.viroh.net` over
-DNS-over-HTTPS (pkarr is HTTP-friendly).
+## Why "direct" only reaches so far — the NAT reality
 
-**Strongest fit for viroh:** reuses our exact protocol + infra, true e2e
-encryption browser↔sender, genuinely "iroh in the browser." **Costs:**
-relayed-only (browsers can't hole-punch), larger WASM bundle, and it rides iroh's
-browser support — **verify current iroh WASM APIs & relay-transport status
-against upstream before committing** (this area moves fast; API names above are
-illustrative).
+Direct WebTransport (Type A) works when the sender is **addressable**: a public IP,
+full-cone NAT, or a port the customer forwards. It does **not** punch NAT, because a
+browser's `WebTransport` can only *dial a URL* — it has no ICE agent and can't do
+the coordinated hole-punch iroh's native stack does. Measured NAT distribution:
 
-## Decode axis — WebCodecs & the MJPEG problem
+| Sender's network            | Prevalence                          | Direct WT? | Path        |
+|-----------------------------|-------------------------------------|-----------|-------------|
+| Public IP / full-cone       | your fleet + a minority of homes    | ✅ yes    | Type A      |
+| Port-restricted cone        | **most home routers**               | ❌ no*    | Type B      |
+| Symmetric (CGNAT / mobile)  | ~11% of users, up to ~40% on CGNAT  | ❌ no     | Type B      |
 
-**WebCodecs `VideoDecoder` has no "mjpeg" codec.** Registered codecs: `avc1.*`
-(H.264), `vp8`, `vp09.*`, `av01.*`, `hev1.*`. So with today's per-frame JPEGs:
+\* Port-restricted cone is punchable *with coordination*, but not by a browser — see
+"WebRTC, later" below. Pure *address*-restricted NAT (where a sender-side "pre-open"
+could help) is rare; the common restricted type is port-restricted.
 
-1. **Keep MJPEG → decode with `ImageDecoder` / `createImageBitmap`.** Zero sender
-   change. Simple, works, yields `VideoFrame`/`ImageBitmap` for `drawImage`. But
-   still per-frame JPEG (~10 Mbps) and not the hardware `VideoDecoder` fast path.
-2. **Switch to a real codec → unlock `VideoDecoder` (the big win):**
-   hardware-accelerated, sub-frame latency, **10–50× less bandwidth.**
+**Implication:** Type A cleanly covers publicly-reachable senders (notably your own
+fleet on `server.viroh.net`). The large home-NAT population needs Type B (the
+customer relay). That's exactly the two-type split above.
 
-```js
-const dec = new VideoDecoder({
-  output: frame => { ctx.drawImage(frame, 0, 0); frame.close(); },
-  error:  e => console.error(e),
-});
-dec.configure({ codec: 'avc1.42E01E', optimizeForLatency: true });  // H.264 baseline
-dec.decode(new EncodedVideoChunk({ type: isKey ? 'key' : 'delta', timestamp, data }));
-```
+Sources for the numbers: DCUtR/IPFS large-scale NAT-traversal study (~70% punch),
+CGNAT deployment analysis, WebRTC NAT-traversal surveys (~11% symmetric). See the
+conversation log; also RFC 3489 for the taxonomy.
 
-To feed that, the **sender** swaps `jpeg-encoder` for a Rust encoder —
-[`openh264`](https://crates.io/crates/openh264) (pragmatic, low-latency H.264) or
-[`rav1e`](https://crates.io/crates/rav1e) (pure-Rust AV1, slower). Protocol
-changes: metadata gains a `codec` string + decoder `description` (H.264 SPS/PPS);
-each frame gains a tiny header (key/delta flag + timestamp). Keep
-`viroh/mjpeg/1`; add `viroh/h264/1` or `viroh/av01/1`, negotiated by ALPN.
+## Certificates
 
-## Upstream building blocks (evaluated 2026-07-01)
+### Type A — `serverCertificateHashes` (self-signed, pinned)
 
-Both are **100% Rust, no WASM/JS** — neither puts iroh in the browser by itself.
+Browsers let a `WebTransport` client skip CA validation by pinning the server cert's
+SHA-256. Constraints the browser enforces (verify against the current Chrome/W3C
+spec before shipping):
 
-### [`n0-computer/web-transport-iroh`](https://github.com/n0-computer/web-transport-iroh)
-- WebTransport *semantics* over an iroh connection, **Rust-to-Rust**. Does NOT let
-  a W3C-`WebTransport` browser dial iroh.
-- **Archived (2026-03), moved into [`moq-dev/web-transport`](https://github.com/moq-dev/web-transport).**
-  Signal: n0's browser-media bet is the `web-transport` trait family + MoQ on top.
-- **Value to us:** that monorepo has sibling backends — a native server
-  (`web-transport-quinn`, reachable from a browser via W3C WebTransport) and a
-  browser WASM client (`web-transport-wasm`). Use `web-transport-quinn` for
-  Path A's gateway instead of hand-rolling HTTP/3. Usable **without** MoQ, but the
-  ecosystem assumes MoQ above it. *(Verify exact crate names in the monorepo.)*
+- **ECDSA (P-256)** key.
+- **Short validity** — on the order of **14 days** max. So the sender **generates
+  and rotates** a fresh cert on a schedule and re-publishes its hash.
+- **HTTP/3 only.**
 
-### [`n0-computer/iroh-roq`](https://github.com/n0-computer/iroh-roq) — the useful one
-- **RoQ = RTP-over-QUIC** ([draft-ietf-avtcore-rtp-over-quic](https://datatracker.ietf.org/doc/draft-ietf-avtcore-rtp-over-quic/)),
-  implemented as an iroh protocol. **RoQ ≠ MoQ** — this is the lightweight,
-  packet-level, WebRTC-adjacent media path, i.e. exactly the "not MoQ" option.
-- Gives us, over our hand-rolled `[u32 len]` framing: RTP headers per packet —
-  **sequence numbers, timestamps, marker bit (frame boundary), payload type
-  (codec)**, SSRC; sessions/flows; datagram-vs-stream media handling. Maps 1:1
-  onto WebCodecs (RTP timestamp → chunk timestamp, marker bit → frame boundary,
-  payload type → `configure({codec})`).
-- **Catch:** Rust-only; browsers don't speak RoQ natively. Terminate RoQ at a
-  gateway and hand WebCodecs chunks to the browser, OR run `iroh-roq` inside
-  iroh-WASM (gated on iroh WASM maturity + `iroh-roq` building for `wasm32`).
+The hash is `SHA-256(DER(cert))`. The sender prints/serves `{ url, certHashB64 }`;
+the browser passes it as `serverCertificateHashes: [{ algorithm: "sha-256", value:
+<32 bytes> }]`. **Trust tie-in:** publish the cert hash *signed by the sender's iroh
+node key* so the browser is really pinning "the device whose key I trust," not just
+"some cert" — this recovers the *dial-keys-not-IPs* property over a raw WT dial.
 
-### How they slot in
+### Type B — real Let's Encrypt on the relay
 
-| | Pipe to browser | Media framing (Rust) | Browser decode |
-|---|---|---|---|
-| **Path A (gateway)** | `web-transport-quinn` (W3C WebTransport) | **`iroh-roq`** on the iroh link (or keep JPEG framing) | WebCodecs `VideoDecoder` |
-| **Path B (iroh-WASM)** | iroh's own browser transport (relay) | `iroh-roq` in WASM (if it builds) | WebCodecs `VideoDecoder` |
+The customer's `viroh-relay` has a DNS name and a normal LE cert (the box already has
+`directory.viroh.net` + `server.viroh.net` certs as a template). No hash pinning, no
+14-day rotation — ordinary HTTPS/H3. The iroh leg (device→relay) is separately E2E
+via iroh identity.
 
-## Recommended sequencing
+## WebRTC, later (the port-restricted gap)
 
-| Phase | Pipe | Decode | Sender change | Gets you |
-|---|---|---|---|---|
-| **0 (today)** | HTTP multipart | `<img>` | none | works everywhere, no JS |
-| **1** | **WebTransport** gateway | `ImageDecoder` (MJPEG) | none | Chrome-native transport + canvas; proves the JS framing parser |
-| **2** | WebTransport gateway | **`VideoDecoder`** | add `openh264`/`rav1e` + codec metadata (or adopt `iroh-roq`) | real HW decode, ~20× less bandwidth |
-| **3** | **iroh-WASM** (relay) | `VideoDecoder` | new ALPN only | true iroh-in-browser, drop the bespoke gateway |
+The one thing neither Type A nor Type B-over-a-single-relay gives you is *direct*
+browser↔device through a **port-restricted** home NAT without a relay in the path.
+Only **WebRTC data channels** can do that from a browser (the browser's ICE agent
+punches). It's a heavier stack (the sender must speak ICE/DTLS/SCTP — e.g. `str0m`),
+data rides SCTP not QUIC, and **symmetric NAT still falls back to a TURN relay**. So:
 
-Phase 1 is the cheapest high-signal step: validates the WebTransport pipe and the
-JS `read_frame` port against the existing MJPEG sender with **no sender changes**.
-Phase 3 is the north star but depends on iroh's browser-WASM maturity.
+- We are **not** building WebRTC now.
+- iroh's own roadmap names WebRTC data channels as its browser-P2P direction, so we
+  may inherit browser punch-through from upstream rather than hand-rolling it.
+- Until then, port-restricted/symmetric senders use Type B (customer relay), which is
+  a fine answer and keeps the "no external service" property.
 
-## Steal-this-now (free, no browser work)
+## Decode: `ImageDecoder`, not `VideoDecoder`
 
-Adopt **RoQ's RTP framing model** as viroh's media wire format even before any
-browser work — timestamps + marker bit + payload type. Strict upgrade over
-`[u32 len]`, it's the non-MoQ path we want, and it makes the eventual WebCodecs
-hop trivial. `iroh-roq` provides it off the shelf on the Rust side today
-(CLI sender ↔ receiver), no browser required.
+Our frames are standalone JPEGs (Motion-JPEG, intra-only). `VideoDecoder` has no
+mjpeg codec, so the browser player uses **`ImageDecoder`** per frame → `createImageBitmap`
+→ `<canvas>`. If we later switch the sender to H.264/AV1 intra frames we can move to
+`VideoDecoder` for hardware decode; the transport (Type A / Type B) is unchanged.
 
-## To verify before building
-1. Current **iroh WASM / browser-transport API** — WebSocket-to-relay vs
-   WebTransport-to-relay, and the `Endpoint`/relay builder surface in the WASM
-   target. Check upstream iroh examples.
-2. **`moq-dev/web-transport`** crate names/backends (quinn server, wasm client),
-   and that server-initiated uni-streams behave as the sketch assumes.
-3. **Cert / UDP-port** setup for HTTP/3 (LE cert over the chosen UDP port; open it
-   in the security group).
+## What's being built (this crate layout)
+
+- **`viroh-wt` crate** (new workspace member; keeps `wtransport`'s dep tree out of the
+  working iroh binaries):
+  - `viroh-wt-sender` — Type A: WebTransport server + rotating ECDSA cert, serves the
+    viroh wire protocol. Reuses `viroh::{write_meta, write_frame, video}`.
+  - `viroh-relay` — Type B: terminates browser WebTransport (LE cert), dials the
+    private sender over iroh, pumps frames. Reuses `viroh::{read_meta, read_frame}`.
+- **`src/wt_player.html`** — browser player: `WebTransport` + `ImageDecoder` + canvas,
+  auto-reconnect. Works for both Type A (pass `serverCertificateHashes`) and Type B
+  (plain LE cert).
+- The existing iroh sender/receiver/fleet and the HTTP-multipart player are **left
+  untouched** as the universal fallback.
+
+## Deployment notes
+
+- `viroh-relay` needs an inbound **UDP** port open (HTTP/3 is UDP). On AWS the
+  **security group must allow that UDP port** — the SG currently blocks 8443/443
+  inbound, so WebTransport won't reach from the public internet until a UDP rule is
+  added. Local/loopback testing works without it.
+- `directory.viroh.net` (same box as `server.viroh.net`, LE cert present) is the
+  natural home to run a reference `viroh-relay`.
+- WebTransport requires a **secure context** in the browser (https or localhost); the
+  player page must be served over TLS or from localhost.
+
+## To verify before trusting this in production
+
+- Exact `serverCertificateHashes` cert rules (validity cap, key type) on current Chrome.
+- `wtransport` API surface for feeding a custom cert + reading its SHA-256, and for
+  server-initiated unidirectional streams.
+- That a browser `WebTransport` reader reassembles our `[u32 len][jpeg]` framing across
+  stream chunk boundaries (the player must buffer, not assume one chunk == one frame).
+- Cert-rotation cadence and how the browser is handed a fresh hash mid-session.
