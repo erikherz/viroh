@@ -139,6 +139,24 @@ function copyLink(nid) {
   navigator.clipboard.writeText(watchUrl(nid));
 }
 
+// WebTransport relay config (from /config). When a relay is configured, the
+// "watch (wt)" button opens the /wt player pointed at <relay>/watch/<node-id>.
+let WT = { url: null, hash: null };
+async function loadConfig() {
+  try {
+    const c = await (await fetch("/config")).json();
+    WT.url = c.wt_relay_url || null;
+    WT.hash = c.wt_relay_hash || null;
+  } catch (_) { /* leave WT disabled */ }
+}
+function wtWatchUrl(nid) {
+  if (!WT.url) return null;
+  const base = WT.url.replace(/\/+$/, "");
+  let u = "/wt?url=" + encodeURIComponent(base + "/watch/" + nid);
+  if (WT.hash) u += "&hash=" + encodeURIComponent(WT.hash);
+  return u;
+}
+
 function render(agents) {
   $("count").textContent = agents.length + " agent" + (agents.length === 1 ? "" : "s");
   $("empty").style.display = agents.length ? "none" : "block";
@@ -147,6 +165,7 @@ function render(agents) {
       ? `<div class="nid"><b>${a.node_id}</b>
            <div class="row" style="margin-top:6px">
              <a href="/sources/${a.node_id}" target="_blank"><button>watch ▶</button></a>
+             ${WT.url ? `<a href="${wtWatchUrl(a.node_id)}" target="_blank"><button title="browser-native WebTransport via relay">watch (wt) ▶</button></a>` : ""}
              <button onclick="copyLink('${a.node_id}')">copy link</button>
              <select class="rowcolor" title="receiver color mode baked into the copied command"
                      onchange="setColor(${a.id}, this.value)">${colorOptions(colorFor(a.id))}</select>
@@ -174,7 +193,7 @@ function render(agents) {
 async function refresh() {
   try { render(await api("/agents")); } catch (e) { $("count").textContent = "⚠ " + e.message; }
 }
-refresh();
+loadConfig().then(refresh);
 setInterval(refresh, 2000);
 </script>
 </body>

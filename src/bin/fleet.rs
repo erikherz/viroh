@@ -63,6 +63,15 @@ struct Args {
     /// Custom iroh relay URL passed to every agent (e.g. https://server.viroh.net).
     #[arg(long)]
     relay_url: Option<String>,
+    /// Base URL of a `viroh-relay` that bridges senders to browsers over
+    /// WebTransport (e.g. https://public.viroh.net:4433). When set, the dashboard
+    /// shows a "watch (wt)" button linking to `<url>/watch/<node-id>`. Omit to hide it.
+    #[arg(long)]
+    wt_relay_url: Option<String>,
+    /// base64 `serverCertificateHashes` for the relay's cert, needed only when the
+    /// relay uses a self-signed cert. Omit when the relay has a real (CA) cert.
+    #[arg(long)]
+    wt_relay_hash: Option<String>,
 }
 
 /// Per-agent runtime state, shared with the reader/monitor tasks.
@@ -124,6 +133,8 @@ struct Inner {
     sender_bin: PathBuf,
     token: Option<String>,
     relay_url: Option<String>,
+    wt_relay_url: Option<String>,
+    wt_relay_hash: Option<String>,
     /// Our own iroh client endpoint, used to dial senders for the browser bridge.
     endpoint: Endpoint,
 }
@@ -167,6 +178,8 @@ async fn main() -> Result<()> {
             sender_bin,
             token: args.token,
             relay_url: args.relay_url,
+            wt_relay_url: args.wt_relay_url,
+            wt_relay_hash: args.wt_relay_hash,
             endpoint,
         }),
     };
@@ -184,6 +197,7 @@ async fn main() -> Result<()> {
     // anyone with the URL can watch a sender's video in a browser.
     let app = Router::new()
         .route("/", get(|| async { Html(UI_HTML) }))
+        .route("/config", get(config))
         .route("/sources/{node_id}", get(source_page))
         .route("/sources/{node_id}/stream", get(source_stream))
         .route("/wt", get(|| async { Html(WT_PLAYER_HTML) }))
@@ -316,6 +330,22 @@ async fn agent_logs(
     let agent = agents.get(&id).ok_or(ApiError::NotFound)?;
     let logs = agent.rt.lock().unwrap().logs.iter().cloned().collect();
     Ok(Json(logs))
+}
+
+/// Public front-end config: tells the dashboard JS whether a WebTransport relay
+/// is available (and its cert hash, if self-signed) so it can show the "watch (wt)"
+/// button. Public like `/` — carries no secrets.
+#[derive(Serialize)]
+struct FrontendConfig {
+    wt_relay_url: Option<String>,
+    wt_relay_hash: Option<String>,
+}
+
+async fn config(State(state): State<AppState>) -> Json<FrontendConfig> {
+    Json(FrontendConfig {
+        wt_relay_url: state.inner.wt_relay_url.clone(),
+        wt_relay_hash: state.inner.wt_relay_hash.clone(),
+    })
 }
 
 /// Public browser page that plays a sender's live video. We only reflect a
