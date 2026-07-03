@@ -36,6 +36,9 @@ use viroh::{read_frame, read_meta, ALPN};
 const LOG_CAP: usize = 300;
 const UI_HTML: &str = include_str!("../fleet_ui.html");
 const SOURCE_PAGE_HTML: &str = include_str!("../source_page.html");
+/// WebTransport player (Type A direct / Type B relay). Served over HTTPS so the
+/// browser treats it as a secure context. Reads `?url=` and `?hash=` client-side.
+const WT_PLAYER_HTML: &str = include_str!("../wt_player.html");
 /// Multipart boundary for the browser MJPEG bridge.
 const BOUNDARY: &str = "virohframe";
 
@@ -183,6 +186,7 @@ async fn main() -> Result<()> {
         .route("/", get(|| async { Html(UI_HTML) }))
         .route("/sources/{node_id}", get(source_page))
         .route("/sources/{node_id}/stream", get(source_stream))
+        .route("/wt", get(|| async { Html(WT_PLAYER_HTML) }))
         .nest("/api", api)
         .with_state(state.clone());
 

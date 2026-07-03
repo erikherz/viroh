@@ -243,6 +243,48 @@ sudo ./target/release/viroh-fleet \
 
 ---
 
+## Watch in a browser over WebTransport (`viroh-wt`)
+
+The `viroh-wt` crate adds browser playback that **keeps Vivoh out of the video
+path** — the pixels go device→browser (or device→*your* relay→browser) and nothing
+else sees them. Two sender types cover the two networking cases (design details in
+[`docs/browser-transport.md`](docs/browser-transport.md)):
+
+**Type A — public-IP sender, direct to the browser.** The sender is its own
+WebTransport server; the browser pins its self-signed cert. No relay, no gateway.
+
+```sh
+# on a reachable host (public IP / forwarded port). --san must match what the
+# browser dials (DNS name or IP).
+viroh-wt-sender --port 4433 --san server.viroh.net
+#   ... prints:  url = https://server.viroh.net:4433
+#                certhash = <base64 sha-256>   (the browser pins this)
+
+# open the player (served over HTTPS by the fleet so it's a secure context):
+#   https://server.viroh.net:8443/wt?url=https://server.viroh.net:4433&hash=<certhash>
+```
+
+**Type B — NAT'd sender (DHCP camera / IoT), via your own relay.** The sender dials
+out over iroh to a relay *you* run, on *your* box, with *your* Let's Encrypt cert.
+
+```sh
+# on your public relay box (e.g. directory.viroh.net):
+viroh-relay --port 4433 \
+  --cert /etc/letsencrypt/live/directory.viroh.net/fullchain.pem \
+  --key  /etc/letsencrypt/live/directory.viroh.net/privkey.pem
+
+# the sender is an ordinary viroh sender behind NAT; browsers watch it at:
+#   https://directory.viroh.net:4433/watch/<sender-node-id>
+```
+
+> **Ports:** WebTransport is HTTP/3 → **UDP**. The chosen UDP port must be open to
+> the browser (on AWS, add a UDP rule to the security group). WebTransport also
+> requires a secure context (HTTPS or localhost) for the player page.
+>
+> **Cert rotation (Type A):** browsers cap `serverCertificateHashes` certs at ~14
+> days, so `viroh-wt-sender` mints a fresh ECDSA cert each start; restart to rotate
+> and re-publish the hash.
+
 ## Self-hosting your own iroh directory + relay
 
 You can run the two shared pieces yourself instead of using number 0's, giving you
