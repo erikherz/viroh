@@ -49,6 +49,10 @@ const ctx = canvas.getContext("2d");
 
 function setStatus(t, cls) { statusEl.textContent = t; statusEl.className = cls || ""; }
 function b64ToBytes(b64) {
+  // A `+` in the query string decodes to a space; also accept base64url. Normalize
+  // back to standard base64 and re-pad before decoding.
+  b64 = b64.replace(/ /g, "+").replace(/-/g, "+").replace(/_/g, "/");
+  while (b64.length % 4) b64 += "=";
   const bin = atob(b64);
   const a = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) a[i] = bin.charCodeAt(i);
