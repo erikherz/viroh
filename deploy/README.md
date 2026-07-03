@@ -11,6 +11,8 @@ cd ~/viroh
 # 1 vCPU / 2 GB: cap parallelism so the linker doesn't OOM
 CARGO_BUILD_JOBS=1 cargo build --release \
   --bin viroh-sender --bin viroh-receiver --bin viroh-fleet
+# WebTransport browser playback (sender + self-hosted relay), separate crate:
+CARGO_BUILD_JOBS=1 cargo build --release -p viroh-wt
 ```
 
 ## 1. Fleet manager (web UI + API)
@@ -54,6 +56,35 @@ viroh-sender   --relay-url https://server.viroh.net --name studio-A
 viroh-receiver --relay-url https://server.viroh.net <node-id>
 viroh-fleet    --relay-url https://server.viroh.net   # forwarded to every agent
 ```
+
+## 2b. WebTransport browser playback (`viroh-wt`)
+
+Lets browsers watch senders over WebTransport with **no Vivoh service in the video
+path**. See [`../docs/browser-transport.md`](../docs/browser-transport.md).
+
+**Self-hosted relay for NAT'd senders** (Type B) — runs on `directory.viroh.net`
+(its Let's Encrypt cert is already on the box):
+
+```sh
+sudo cp deploy/viroh-relay.service /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now viroh-relay
+sudo systemctl status viroh-relay --no-pager
+```
+
+Browsers watch a sender at `https://directory.viroh.net:4433/watch/<node-id>`.
+
+**Public-IP direct sender** (Type A) — no relay at all:
+
+```sh
+target/release/viroh-wt-sender --port 4433 --san server.viroh.net
+# prints url + certhash; open the fleet-hosted player:
+#   https://server.viroh.net:8443/wt?url=https://server.viroh.net:4433&hash=<certhash>
+```
+
+> ⚠️ **WebTransport is HTTP/3 = UDP.** Open inbound **UDP/4433** in the AWS security
+> group. Until that UDP rule exists, the browser cannot reach the sender/relay from
+> the public internet (loopback/local testing still works). This is the same class
+> of SG change noted for the fleet's TCP 8443.
 
 ## 3. Self-hosted DNS directory (optional, needs registrar changes)
 

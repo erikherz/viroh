@@ -1,0 +1,23 @@
+[Unit]
+Description=viroh-relay (browser WebTransport <-> iroh bridge for NAT'd senders)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Runs as root so it can read the Let's Encrypt private key.
+User=root
+WorkingDirectory=/home/ubuntu/viroh
+ExecStart=/home/ubuntu/viroh/target/release/viroh-relay \
+  --port 4433 \
+  --cert /etc/letsencrypt/live/directory.viroh.net/fullchain.pem \
+  --key /etc/letsencrypt/live/directory.viroh.net/privkey.pem
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
+
+# NOTE: WebTransport is HTTP/3 = UDP. Open inbound UDP/4433 in the AWS security
+# group, otherwise browsers on the public internet cannot reach the relay.
+# Browsers watch a sender at:  https://directory.viroh.net:4433/watch/<node-id>
