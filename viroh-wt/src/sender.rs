@@ -29,6 +29,14 @@ struct Args {
     /// browser pins by hash, so this is informational, but include the real host.
     #[arg(long = "san", default_values_t = [String::from("localhost")])]
     sans: Vec<String>,
+    /// TLS fullchain PEM (e.g. Let's Encrypt). If given with --key, the browser
+    /// validates the cert normally and NO cert hash is needed. Preferred when the
+    /// sender has a real cert for its hostname (like moq relays on :443).
+    #[arg(long)]
+    cert: Option<String>,
+    /// TLS private key PEM (paired with --cert).
+    #[arg(long)]
+    key: Option<String>,
     /// Frames per second.
     #[arg(long, default_value_t = FPS)]
     fps: u32,
@@ -63,7 +71,18 @@ async fn main() -> Result<()> {
 
     let args = Args::parse();
 
-    let id = viroh_wt::self_signed(&args.sans).context("generating self-signed identity")?;
+    // Real CA cert (browser validates normally, no hash) when --cert/--key given;
+    // otherwise a self-signed cert the browser pins via serverCertificateHashes.
+    let (chain, key, hash_b64) = match (&args.cert, &args.key) {
+        (Some(cert), Some(key)) => {
+            let (chain, key) = viroh_wt::load_pem(cert, key)?;
+            (chain, key, None)
+        }
+        _ => {
+            let id = viroh_wt::self_signed(&args.sans).context("generating self-signed identity")?;
+            (id.chain, id.key, Some(id.hash_b64))
+        }
+    };
 
     let cfg = FrameCfg {
         fps: args.fps,
@@ -82,8 +101,8 @@ async fn main() -> Result<()> {
 
     let endpoint = viroh_wt::wt_server_endpoint(
         SocketAddr::from((Ipv6Addr::UNSPECIFIED, args.port)),
-        id.chain,
-        id.key,
+        chain,
+        key,
     )
     .context("starting WebTransport endpoint")?;
 
@@ -92,16 +111,22 @@ async fn main() -> Result<()> {
     println!("  name     : {}", args.name);
     println!("  listen   : udp/{}  (HTTP/3, web-transport-quinn)", args.port);
     println!("  url      : https://{host}:{}", args.port);
-    println!("  certhash : {}   (base64 sha-256 — the browser pins this)", id.hash_b64);
     println!(
         "  source   : {}x{} @ {}fps jpeg q{}",
         args.width, args.height, args.fps, args.quality
     );
-    println!(
-        "  player   : https://viroh.net/wt?url=https://{host}:{}&hash={}",
-        args.port, id.hash_b64
-    );
-    println!("  NOTE     : cert valid <=14 days (browser rule) — restart to rotate.");
+    match &hash_b64 {
+        Some(hash) => {
+            println!("  cert     : self-signed (browser pins the hash)");
+            println!("  certhash : {hash}");
+            println!("  player   : https://viroh.net/wt?url=https://{host}:{}&hash={hash}", args.port);
+            println!("  NOTE     : self-signed cert valid <=14 days — restart to rotate.");
+        }
+        None => {
+            println!("  cert     : CA-trusted (real cert; browser validates normally)");
+            println!("  player   : https://viroh.net/wt?url=https://{host}:{}", args.port);
+        }
+    }
     println!("  NOTE     : this UDP port must be reachable by the browser (open the AWS SG for public use).");
     println!();
     println!("Waiting for browsers (Ctrl-C to quit)...");
