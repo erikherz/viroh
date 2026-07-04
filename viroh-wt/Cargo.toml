@@ -22,6 +22,10 @@ url = "2.5.8"
 time = "0.3.53"
 quinn = { version = "0.11.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
 rustls = { version = "0.23.41", default-features = false, features = ["aws-lc-rs"] }
+# Self-registration client (dual sender -> fleet /api/register). rustls to match
+# the rest of the tree and avoid an OpenSSL system dep.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+serde_json = "1"
 
 [[bin]]
 name = "viroh-wt-sender"
@@ -30,3 +34,7 @@ path = "src/sender.rs"
 [[bin]]
 name = "viroh-relay"
 path = "src/relay.rs"
+
+[[bin]]
+name = "viroh-dual-sender"
+path = "src/dual_sender.rs"

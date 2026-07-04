@@ -128,7 +128,26 @@ struct AgentView {
     pid: Option<u32>,
     started_at: String,
     log_tail: Vec<String>,
+    /// True for fleet-spawned agents (start/stop/delete/logs apply); false for
+    /// externally-registered senders, which the fleet can only watch, not control.
+    managed: bool,
+    /// Advertised transports, e.g. ["iroh", "wt-direct:https://host:4433"].
+    transports: Vec<String>,
 }
+
+/// A sender that registered itself with the fleet (unmanaged). Kept alive by
+/// heartbeats to `/api/register`; expired after [`EXTERNAL_TTL_SECS`] of silence.
+struct ExternalSender {
+    name: String,
+    node_id: String,
+    transports: Vec<String>,
+    tags: Vec<String>,
+    first_seen: String,
+    last_seen: chrono::DateTime<chrono::Utc>,
+}
+
+/// Drop a registered sender this many seconds after its last heartbeat.
+const EXTERNAL_TTL_SECS: i64 = 45;
 
 #[derive(Clone)]
 struct AppState {
@@ -136,6 +155,7 @@ struct AppState {
 }
 struct Inner {
     agents: Mutex<HashMap<u64, Agent>>,
+    external: Mutex<HashMap<String, ExternalSender>>,
     next_id: AtomicU64,
     sender_bin: PathBuf,
     token: Option<String>,
@@ -191,6 +211,7 @@ async fn main() -> Result<()> {
     let state = AppState {
         inner: Arc::new(Inner {
             agents: Mutex::new(HashMap::new()),
+            external: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
             sender_bin,
             token: args.token,
@@ -204,6 +225,7 @@ async fn main() -> Result<()> {
 
     let api = Router::new()
         .route("/agents", get(list_agents).post(create_agent))
+        .route("/register", post(register_source))
         .route("/agents/{id}", axum::routing::delete(delete_agent))
         .route("/agents/{id}/start", post(start_agent))
         .route("/agents/{id}/stop", post(stop_agent))
@@ -268,10 +290,67 @@ async fn auth(State(state): State<AppState>, req: axum::extract::Request, next: 
 }
 
 async fn list_agents(State(state): State<AppState>) -> Json<Vec<AgentView>> {
-    let agents = state.inner.agents.lock().unwrap();
-    let mut views: Vec<AgentView> = agents.values().map(view_of).collect();
-    views.sort_by_key(|v| v.id);
+    let now = chrono::Utc::now();
+    let mut views: Vec<AgentView> = {
+        let agents = state.inner.agents.lock().unwrap();
+        agents.values().map(view_of).collect()
+    };
+    // Fold in externally-registered senders, pruning any that stopped heart-beating.
+    {
+        let mut ext = state.inner.external.lock().unwrap();
+        ext.retain(|_, e| (now - e.last_seen).num_seconds() < EXTERNAL_TTL_SECS);
+        views.extend(ext.values().map(external_view));
+    }
+    // Managed agents first (by id), then registered senders (by name).
+    views.sort_by(|a, b| {
+        b.managed
+            .cmp(&a.managed)
+            .then(a.id.cmp(&b.id))
+            .then_with(|| a.name.cmp(&b.name))
+    });
     Json(views)
+}
+
+#[derive(Deserialize)]
+struct RegisterReq {
+    name: String,
+    node_id: String,
+    #[serde(default)]
+    transports: Vec<String>,
+    #[serde(default)]
+    tags: Vec<String>,
+}
+
+/// Upsert an externally-run sender into the catalog. Token-gated like the rest of
+/// `/api/*`, so a sender must present the fleet token to register. Idempotent: the
+/// sender re-POSTs on a heartbeat to stay listed.
+async fn register_source(
+    State(state): State<AppState>,
+    Json(req): Json<RegisterReq>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let node_id = req.node_id.trim().to_string();
+    if node_id.len() != 64 || !node_id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(ApiError::BadRequest(
+            "node_id must be a 64-char hex EndpointId".into(),
+        ));
+    }
+    let now = chrono::Utc::now();
+    let mut ext = state.inner.external.lock().unwrap();
+    let entry = ext.entry(node_id.clone()).or_insert_with(|| ExternalSender {
+        name: req.name.clone(),
+        node_id: node_id.clone(),
+        transports: Vec::new(),
+        tags: Vec::new(),
+        first_seen: now.to_rfc3339(),
+        last_seen: now,
+    });
+    entry.name = req.name;
+    entry.transports = req.transports;
+    entry.tags = req.tags;
+    entry.last_seen = now;
+    Ok(Json(
+        serde_json::json!({ "ok": true, "ttl_secs": EXTERNAL_TTL_SECS }),
+    ))
 }
 
 async fn create_agent(
@@ -538,12 +617,34 @@ fn view_of(agent: &Agent) -> AgentView {
         pid: rt.pid,
         started_at: agent.started_at.clone(),
         log_tail: rt.logs.iter().rev().take(6).rev().cloned().collect(),
+        managed: true,
+        transports: vec!["iroh".to_string()],
+    }
+}
+
+/// Renders an externally-registered sender as an [`AgentView`] (id 0, unmanaged).
+fn external_view(e: &ExternalSender) -> AgentView {
+    AgentView {
+        id: 0,
+        name: e.name.clone(),
+        fps: 0,
+        quality: 0,
+        width: 0,
+        height: 0,
+        status: "registered".to_string(),
+        node_id: Some(e.node_id.clone()),
+        pid: None,
+        started_at: e.first_seen.clone(),
+        log_tail: Vec::new(),
+        managed: false,
+        transports: e.transports.clone(),
     }
 }
 
 /// API error type that renders as a JSON-ish HTTP error.
 enum ApiError {
     NotFound,
+    BadRequest(String),
     Conflict(String),
     Internal(String),
 }
@@ -551,6 +652,7 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let (code, msg) = match self {
             ApiError::NotFound => (StatusCode::NOT_FOUND, "agent not found".to_string()),
+            ApiError::BadRequest(m) => (StatusCode::BAD_REQUEST, m),
             ApiError::Conflict(m) => (StatusCode::CONFLICT, m),
             ApiError::Internal(m) => (StatusCode::INTERNAL_SERVER_ERROR, m),
         };
