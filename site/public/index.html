@@ -4,7 +4,7 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>viroh — peer-to-peer video over iroh</title>
-<meta name="description" content="viroh streams live video over iroh's QUIC network — watch it as terminal ASCII or real browser video. End-to-end encrypted, NAT-traversing, self-hostable relay. Pure Rust." />
+<meta name="description" content="viroh streams live video over iroh's QUIC network — watch it as terminal ASCII or real browser video. End-to-end encrypted, NAT-traversing, self-hostable relay and directory. Pure Rust." />
 <link rel="icon" href="favicon.svg" type="image/svg+xml" />
 <meta property="og:title" content="viroh — peer-to-peer video over iroh" />
 <meta property="og:description" content="Video that dials a public key, not an address. Terminal or browser. Pure Rust." />
@@ -163,7 +163,7 @@
       <h1>Video that dials a <span class="grad">public key</span>, not an address.</h1>
       <p class="lede">Viroh streams live video over iroh's QUIC network — watch it as colored
         terminal ASCII or as real video in your browser. End-to-end encrypted, NAT-traversing,
-        with a relay you can host yourself. Pure Rust, no ffmpeg.</p>
+        with a relay and directory you can host yourself. Pure Rust, no ffmpeg.</p>
       <div class="cta">
         <a class="btn primary" href="#how">See how it works</a>
         <a class="btn ghost" href="https://github.com/erikherz/viroh" target="_blank" rel="noopener">View on GitHub</a>
@@ -227,9 +227,9 @@
         <div class="feat"><div class="ico">🖥️</div><h3>Watch in your terminal</h3>
           <p>A receiver renders the stream as colored Unicode half-blocks — a legible anti-aliased timecode, right in your shell.</p></div>
         <div class="feat"><div class="ico">🌐</div><h3>…or in a browser</h3>
-          <p>The gateway bridges the Motion-JPEG stream to <code>multipart/x-mixed-replace</code> — real video in a plain <code>&lt;img&gt;</code>, no transcoding.</p></div>
-        <div class="feat"><div class="ico">🛰️</div><h3>Host your own relay</h3>
-          <p>Run your own iroh relay for an independent data path — point any binary at it with one flag. Self-hosting the discovery directory too is on the roadmap.</p></div>
+          <p>Real video in the browser — an MJPEG gateway into a plain <code>&lt;img&gt;</code>, or a direct <b>WebTransport</b> path for lower latency. No transcoding either way.</p></div>
+        <div class="feat"><div class="ico">🛰️</div><h3>Host the whole network</h3>
+          <p>Run your own iroh relay <em>and</em> discovery directory — point any binary at them with a flag each. Self-hostable end to end, with no dependency on anyone else's infrastructure.</p></div>
         <div class="feat"><div class="ico">🦀</div><h3>Pure Rust, no ffmpeg</h3>
           <p>Encode and decode with <code>jpeg-encoder</code> + <code>zune-jpeg</code>. No C codec libraries, no system dependencies.</p></div>
       </div>
@@ -258,7 +258,7 @@
     <div class="wrap">
       <div class="card2">
         <span class="kicker" style="color:#34d399">Open source</span>
-        <h2>Clone it, point it at your own relay, go live.</h2>
+        <h2>Clone it, point it at your own relay and directory, go live.</h2>
         <p class="sub">viroh is pure Rust and self-hostable end to end. Build the binaries, run a sender,
           and watch it from a terminal or a browser in minutes.</p>
         <div class="cta">
