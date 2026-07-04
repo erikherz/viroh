@@ -9,7 +9,12 @@ video agents and **watch any of them as real video in a browser**.
 | `viroh-sender` | synthesizes a 640×480 timecode signal, encodes Motion-JPEG, streams it over iroh |
 | `viroh-receiver <node-id>` | dials a sender by its iroh node id, decodes, renders colored half-block ASCII |
 | `viroh-fleet` | web UI + JSON API to start/stop/monitor many sender agents on one host, plus a browser gateway (`/sources/<id>`) to watch any agent's real video |
+| `viroh-wt-sender` | Type A: a standalone WebTransport server — streams straight to a browser, no iroh in the path |
+| `viroh-relay` | Type B: bridges a NAT'd iroh sender to browsers over WebTransport |
+| `viroh-dual-sender` | one binary, two doors: native iroh **and/or** direct WebTransport, one shared encoder |
 
+The first three are the core `viroh` crate; the last three live in the `viroh-wt`
+crate ([browser playback over WebTransport](#watch-in-a-browser-over-webtransport-viroh-wt), below).
 Everything is pure Rust — no C codec libraries, no ffmpeg.
 
 ---
@@ -120,11 +125,20 @@ over the relay as a fallback. Either way it's the same encrypted QUIC stream to
 your code.
 
 So the relay and the directory are the two pieces of shared infrastructure, and by
-default they're both number 0's. You can already run **your own relay** — a live one
-is at `https://server.viroh.net`; point any binary at it with `--relay-url
-https://server.viroh.net` (sender, receiver, and fleet all accept it). The
-**directory** (pkarr/DNS discovery) still resolves through n0's `dns.iroh.link` — a
-client-side flag to select your own is on the roadmap (see below).
+default they're both number 0's — but **you can now self-host either or both** and
+point any binary (sender, receiver, fleet) at your own:
+
+- **Relay** — `--relay-url https://server.viroh.net` (a live one runs there). This is
+  the data path / hole-punch coordinator.
+- **Directory** — `--pkarr-relay https://directory.viroh.net/pkarr` (a live one runs
+  there). This clears n0's discovery and installs a pkarr publisher + resolver
+  pointed at your directory, so the node publishes and resolves its address **only**
+  through it.
+
+With both flags set, discovery and the data path are entirely yours and n0 is never
+touched — verified end-to-end (a sender publishing solely to `directory.viroh.net`,
+resolved and dialed by a receiver with n0 discovery cleared). See
+[Self-hosting](#self-hosting-run-your-own-relay-and-directory) below.
 
 ---
 
@@ -142,15 +156,25 @@ processes on the host it runs on.
 
   | method + path | action |
   | --- | --- |
-  | `GET /api/agents` | list agents with status, node id, pid, recent logs |
+  | `GET /api/agents` | list agents **and** registered external senders; each carries a `managed` flag |
   | `POST /api/agents` | launch an agent (JSON body: `name`, `fps`, `quality`, `width`, `height`) |
   | `POST /api/agents/{id}/stop` | stop (kill) the agent |
   | `POST /api/agents/{id}/start` | relaunch a stopped agent |
   | `DELETE /api/agents/{id}` | stop and forget the agent |
   | `GET /api/agents/{id}/logs` | full captured log buffer |
+  | `POST /api/register` | an *external* sender announces itself (`name`, `node_id`, `transports`, `tags`) |
 
-Each agent is a child `viroh-sender`; the fleet captures its stdout/stderr,
+Each managed agent is a child `viroh-sender`; the fleet captures its stdout/stderr,
 sniffs the node id, and kills it cleanly on stop/delete (and on fleet exit).
+
+**Registered (external) senders.** A sender running anywhere can `POST /api/register`
+to appear in the dashboard as an *unmanaged* source — watchable (the fleet resolves
+its node id through the directory and serves it to browsers) but not start/stop-able,
+since the fleet has no process handle. Each `GET /api/agents` entry has a `managed`
+flag (`true` for spawned agents, `false` for registered ones); external entries show
+`status: "registered"` and expire ~45 s after their last heartbeat. This makes the
+fleet an enumerable **catalog** — "what's live" — on top of the directory's
+resolve-by-id lookup. `viroh-dual-sender --register-url <fleet>` is a ready client.
 
 ### Launching a sender — three ways
 
@@ -189,10 +213,13 @@ viroh-sender --name "cli-test" --relay-url https://server.viroh.net
 #   ... prints its node id; stays in the foreground waiting for receivers
 ```
 
-The fleet has no handle on this process, so it **won't appear in the dashboard**
-and has no managed stop/start — read the node id from its own stdout and stop it
-with Ctrl-C. It's still fully watchable: the browser gateway and `viroh-receiver`
-both just dial the node id. To keep it alive after logout, detach it:
+The fleet has no handle on this process, so it has no managed stop/start — read the
+node id from its own stdout and stop it with Ctrl-C. It's still fully watchable: the
+browser gateway and `viroh-receiver` both just dial the node id. By default it
+**won't appear in the dashboard**, but it can **opt in**: `viroh-dual-sender` (or any
+client that `POST`s `/api/register`) with `--register-url https://<fleet>:8443
+--register-token <token>` lists itself as a *registered* source the fleet can watch
+(see **Registered (external) senders** above). To keep it alive after logout, detach it:
 
 ```sh
 nohup viroh-sender --name "cli-test" --relay-url https://server.viroh.net > ~/cli-sender.log 2>&1 &
@@ -219,13 +246,18 @@ browsers (and terminal receivers) can watch one sender at once.
 **Options**
 
 ```
---bind <addr>        listen address           (default 0.0.0.0:8080)
---sender-bin <path>  path to viroh-sender     (default: next to viroh-fleet)
---tls-cert <pem>     enable HTTPS (with --tls-key)
+--bind <addr>          listen address           (default 0.0.0.0:8080)
+--sender-bin <path>    path to viroh-sender     (default: next to viroh-fleet)
+--tls-cert <pem>       enable HTTPS (with --tls-key)
 --tls-key  <pem>
---token <secret>     require Authorization: Bearer <secret> on /api/*
-                     (also reads $VIROH_FLEET_TOKEN; the UI has a token field)
---relay-url <url>    custom iroh relay forwarded to every launched agent
+--token <secret>       require Authorization: Bearer <secret> on /api/*
+                       (also reads $VIROH_FLEET_TOKEN; the UI has a token field)
+--relay-url <url>      custom iroh relay forwarded to every launched agent
+--pkarr-relay <url>    custom discovery directory forwarded to every launched agent
+                       (also used by the fleet's own gateway to resolve senders)
+--wt-relay-url <url>   a viroh-relay base URL (e.g. https://public.viroh.net:4433);
+                       shows a "watch (wt)" button on each agent row
+--wt-relay-hash <b64>  serverCertificateHashes for the wt relay's cert (self-signed only)
 ```
 
 **Production example (HTTPS + token), e.g. on server.viroh.net:**
@@ -274,14 +306,37 @@ sender never needs its public IP, a forwarded port, or a cert — see the P2P se
 in the design doc. The relay logs which path it got (`RELAYED` vs `DIRECT`).
 
 ```sh
-# on your public relay box, homed on the same iroh relay your senders use:
+# on your public relay box, homed on the SAME relay + directory your senders use:
 viroh-relay --port 4433 --san public.viroh.net \
   --cert /etc/letsencrypt/live/public.viroh.net/fullchain.pem \
   --key  /etc/letsencrypt/live/public.viroh.net/privkey.pem \
-  --relay-url https://server.viroh.net
+  --relay-url   https://server.viroh.net \
+  --pkarr-relay https://directory.viroh.net/pkarr
 
 # browsers watch any NAT'd sender at:
 #   https://public.viroh.net:4433/watch/<sender-node-id>
+```
+
+Pass `--pkarr-relay` whenever your senders publish to a self-hosted directory
+(rather than n0) — otherwise the bridge resolves through n0 and can't find them.
+
+**Type C — dual-role sender (`viroh-dual-sender`).** One binary, one encoder, two
+doors: it serves native iroh receivers **and/or** browsers directly over
+WebTransport. With neither `--iroh` nor `--wt` it runs both. On a **LAN this is the
+best path** — a browser on the same network reaches the sender directly, so there's
+no NAT, hence no relay, no directory, no hole-punch, and the video never leaves the
+network:
+
+```sh
+# LAN: direct-to-browser, self-signed cert pinned by the browser (no CA, no DNS):
+viroh-dual-sender --wt --san 192.168.1.50 --wt-port 4433
+#   ... prints certhash + a player URL to open in Chrome on the same network.
+
+# Both doors + self-register with a fleet so it shows in the dashboard:
+viroh-dual-sender \
+  --relay-url   https://server.viroh.net \
+  --pkarr-relay https://directory.viroh.net/pkarr \
+  --register-url https://server.viroh.net:8443 --register-token <token>
 ```
 
 **From the fleet UI:** run `viroh-fleet` with `--wt-relay-url https://<relay>:4433`
@@ -302,38 +357,45 @@ and each agent gets a **`watch (wt)`** button next to its MJPEG `watch` button.
 > **expired** cert and browsers reject it. Restart to rotate and re-publish the hash;
 > automatic in-process rotation is a TODO.
 
-## Self-hosting the relay (the directory is on the roadmap)
+## Self-hosting: run your own relay and directory
 
-The relay and the discovery directory are the two shared pieces. **The relay you can
-self-host and use today; the directory you can run, but clients can't be pointed at it
-yet** — so discovery still goes through n0. You need a public host with a DNS name and
-TLS cert (exactly what `server.viroh.net` has).
+The relay and the discovery directory are the two shared pieces, and **both can be
+self-hosted today** — with both flags set, discovery and the data path are entirely
+yours and n0 is never touched. Each needs a public host with a DNS name and TLS cert.
 
 **Relay** ([`iroh-relay`](https://crates.io/crates/iroh-relay) built with the `server`
-feature). A live one runs on `server.viroh.net`; point any binary at it with
-`--relay-url https://server.viroh.net` (sender, receiver, and fleet all accept it):
+feature) — the data path and hole-punch coordinator. A live one runs on
+`server.viroh.net`; point any binary at it with `--relay-url https://server.viroh.net`
+(sender, receiver, fleet, `viroh-relay`, and `viroh-dual-sender` all accept it):
 
 ```sh
 cargo install iroh-relay --features server
 iroh-relay --help        # point it at your Let's Encrypt cert/key
 ```
 
-See `deploy/` for the systemd unit + config used on `server.viroh.net`. This gives you
-an independent **data path** — your relay carries the traffic, n0's carries none.
-
 **Directory** ([`iroh-dns-server`](https://crates.io/crates/iroh-dns-server)) — the
-pkarr/DNS server that maps EndpointIds → addresses. You can run it, but there is **no
-client-side flag to select a custom directory yet** (on the roadmap), so senders and
-receivers still publish and resolve through n0's `dns.iroh.link` regardless. Until that
-flag lands, running your own directory doesn't change client behavior.
+pkarr/DNS server that maps EndpointIds → addresses. A live one runs on
+`directory.viroh.net`; select it with `--pkarr-relay https://directory.viroh.net/pkarr`.
+That flag clears n0's discovery and installs a pkarr publisher + resolver at your URL,
+so nodes publish and resolve **only** through your directory:
 
 ```sh
 cargo install iroh-dns-server
-iroh-dns-server --help   # configure the http(s) + DNS ports and your zone
+iroh-dns-server --config deploy/iroh-dns-server.config.toml   # DNS on :53, pkarr+DoH on :443
 ```
 
-So today: an independent relay, but n0 for discovery. A *fully* independent network
-waits on the directory-selection flag.
+See [`deploy/iroh-dns-server.config.toml`](deploy/iroh-dns-server.config.toml) for the
+standard dedicated-host layout (and the systemd unit for the relay in `deploy/`). One
+gotcha: Ubuntu's `systemd-resolved` already holds `127.0.0.53:53`, so bind the DNS
+server to the host's own interface IP rather than `0.0.0.0:53`.
+
+**The reference deployment** spreads the roles across three boxes, all n0-free:
+
+| host | runs | role |
+| --- | --- | --- |
+| `directory.viroh.net` | `iroh-dns-server` | discovery (pkarr/DNS on :53, publish+DoH on :443) |
+| `server.viroh.net` | `iroh-relay` + `viroh-fleet` | relay (:80/:443) and the fleet control plane (:8443) |
+| `public.viroh.net` | `viroh-relay` | browser WebTransport bridge (UDP :4433) |
 
 ---
 
