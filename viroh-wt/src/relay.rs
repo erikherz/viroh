@@ -13,7 +13,9 @@ use std::sync::Arc;
 
 use anyhow::{anyhow, Context, Result};
 use clap::Parser;
+use iroh::address_lookup::{PkarrPublisher, PkarrResolver};
 use iroh::{endpoint::presets, Endpoint, EndpointId, RelayMap, RelayMode};
+use url::Url;
 use web_transport_quinn::Request;
 
 use viroh::{read_frame, read_meta, ALPN};
@@ -38,6 +40,11 @@ struct Args {
     /// Use the SAME relay the senders are homed on so discovery/connectivity works.
     #[arg(long)]
     relay_url: Option<String>,
+    /// Custom discovery directory (pkarr relay URL, e.g.
+    /// https://directory.viroh.net/pkarr) for resolving senders. Use the SAME
+    /// directory the senders publish to, instead of n0's.
+    #[arg(long)]
+    pkarr_relay: Option<String>,
 }
 
 #[tokio::main]
@@ -59,6 +66,17 @@ async fn main() -> Result<()> {
         let map = RelayMap::try_from_iter([url.as_str()])
             .map_err(|e| anyhow!("invalid --relay-url {url}: {e}"))?;
         ep_builder = ep_builder.relay_mode(RelayMode::Custom(map));
+    }
+    if let Some(pkarr) = &args.pkarr_relay {
+        // Resolve senders through our own directory instead of n0 — must match
+        // the directory the senders publish to.
+        let url: Url = pkarr
+            .parse()
+            .map_err(|e| anyhow!("invalid --pkarr-relay {pkarr}: {e}"))?;
+        ep_builder = ep_builder
+            .clear_address_lookup()
+            .address_lookup(PkarrPublisher::builder(url.clone()))
+            .address_lookup(PkarrResolver::builder(url));
     }
     let iroh_ep = ep_builder.bind().await?;
     iroh_ep.online().await;
