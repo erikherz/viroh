@@ -48,6 +48,102 @@ on exit. Many receivers can watch one sender at once.
 
 ---
 
+## Recipes — one block per scenario
+
+Binaries are in `target/release/` (drop the path if they're on your `PATH`). The
+`*.viroh.net` hosts are the reference deployment — substitute your own. `<ID>` is a
+sender's node id (64 hex chars, printed on startup).
+
+**1 · Terminal ↔ terminal, peer-to-peer (n0 defaults).** The simplest path.
+
+```sh
+viroh-sender --name studio            # prints:  node id: <ID>
+viroh-receiver <ID>                   # on any machine, anywhere
+```
+
+**2 · Terminal ↔ terminal, your own relay + directory (n0-free).** Both ends must use
+the **same** relay and directory.
+
+```sh
+viroh-sender --name studio \
+  --relay-url https://server.viroh.net --pkarr-relay https://directory.viroh.net/pkarr
+viroh-receiver <ID> \
+  --relay-url https://server.viroh.net --pkarr-relay https://directory.viroh.net/pkarr
+```
+
+> A receiver *without* `--pkarr-relay` asks n0, which has no record for a
+> self-hosted sender → `Failed to resolve TXT record`. That error means "wrong
+> directory," not "broken."
+
+**3 · Browser → sender, direct WebTransport (same machine or LAN).** No relay, no
+directory — just the browser and the sender. Chrome only; the player page needs a
+secure context (`viroh.net/wt` over HTTPS works).
+
+```sh
+# same Mac (browser + sender on one box):
+viroh-sender --wt --san localhost --wt-port 4433        # copy the printed certhash
+#   open:  https://viroh.net/wt?url=https://localhost:4433&hash=<certhash>
+
+# another device on the LAN — use the sender's LAN IP for BOTH --san and the url:
+viroh-sender --wt --san 192.168.1.50 --wt-port 4433
+#   open:  https://viroh.net/wt?url=https://192.168.1.50:4433&hash=<certhash>
+```
+
+> The self-signed cert is valid ~13 days; restart to rotate and re-copy the hash.
+> `--wt` alone is WebTransport-only (no iroh, no relay, zero egress). This door is the
+> one case that needs the UDP port reachable — browsers can't hole-punch.
+
+**4 · Browser → NAT'd sender, via the WebTransport bridge.** The sender stays a normal
+(self-hosted) iroh sender behind NAT; a public `viroh-relay` bridges it to browsers.
+
+```sh
+# the sender — behind NAT, no public port, no cert:
+viroh-sender --name cam \
+  --relay-url https://server.viroh.net --pkarr-relay https://directory.viroh.net/pkarr
+
+# the bridge — on a public box (real cert), homed on the SAME relay + directory:
+viroh-relay --port 4433 --san public.viroh.net \
+  --cert /etc/letsencrypt/live/public.viroh.net/fullchain.pem \
+  --key  /etc/letsencrypt/live/public.viroh.net/privkey.pem \
+  --relay-url https://server.viroh.net --pkarr-relay https://directory.viroh.net/pkarr
+
+# watch (real cert on the bridge → no hash needed):
+#   https://viroh.net/wt?url=https://public.viroh.net:4433/watch/<ID>
+```
+
+**5 · Browser → sender, MJPEG gateway (via fleet).** Any sender the fleet can resolve
+is watchable as plain Motion-JPEG in an `<img>`:
+
+```
+https://<your-fleet>:8443/sources/<ID>
+```
+
+The fleet dashboard's **watch ▶** / **watch (wt)** buttons build these URLs for you.
+
+**6 · Terminal watches a WebTransport stream.** The receiver can be the WebTransport
+client too (handy for a headless check):
+
+```sh
+viroh-receiver --wt https://localhost:4433 --hash <certhash>        # a --wt sender
+viroh-receiver --wt https://public.viroh.net:4433/watch/<ID>        # the bridge (real cert)
+```
+
+**7 · Fleet — launch a managed agent, or self-register a standalone sender.**
+
+```sh
+# TOKEN from the fleet's systemd unit; managed agent via the API:
+curl -sk -X POST https://<fleet>:8443/api/agents -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"name":"cli","fps":30,"quality":90,"width":640,"height":480}'
+
+# OR run a sender anywhere and self-register it (appears as an unmanaged source):
+viroh-sender --name field \
+  --relay-url https://server.viroh.net --pkarr-relay https://directory.viroh.net/pkarr \
+  --register-url https://<fleet>:8443 --register-token $TOKEN
+```
+
+---
+
 ## How it works
 
 ```
