@@ -241,33 +241,6 @@ needs no DNS delegation at all, since trust is by hash rather than by hostname.
 
 ---
 
-## 8. Where this sits vs. iroh's roadmap — open questions for n0
-
-Our honest read: this is **not** "iroh in the browser." The Shape-A sender sidesteps
-iroh entirely (a standalone WebTransport server reusing our JPEG codec); the bridge
-keeps the sender a vanilla iroh node and translates at the edge. Neither makes the
-*browser* an iroh peer — iroh already has the relay-only browser node for that.
-
-What we think *is* a contribution: a **working, verified proof** of the
-`serverCertificateHashes` direct-WebTransport path that your docs list as a
-possibility but haven't committed to — for live media, with the two silent-failure
-gotchas above already mapped.
-
-Questions we'd love your take on:
-
-1. Is **browser-direct** (WebTransport + `serverCertificateHashes`, and/or WebRTC) a
-   direction iroh intends to own natively, or leave to the ecosystem?
-2. If native: **WebTransport or WebRTC** first? WebTransport is a clean QUIC fit but
-   can't hole-punch (fine on-LAN, needs a reachable edge otherwise); WebRTC is the
-   only browser API that *can* hole-punch, at the cost of a second stack.
-3. Would a WebTransport listener that a browser can dial directly ever live *inside*
-   an iroh endpoint (so one node serves native peers and browsers from one socket),
-   rather than as the parallel listener we run today?
-4. Should the two gotchas in §4 be folded into `web-transport-quinn`'s server
-   defaults / the iroh browser docs?
-
----
-
 ## Appendix — reproduce it
 
 ```bash
