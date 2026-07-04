@@ -142,6 +142,10 @@ async fn main() -> Result<()> {
     );
 
     let mut handles = Vec::new();
+    // Collected across the two doors, then handed to the fleet registration below.
+    let mut node_id_opt: Option<String> = None;
+    let mut wt_url: Option<String> = None;
+    let mut wt_hash: Option<String> = None;
 
     // -------------------- native iroh door --------------------
     if do_iroh {
@@ -175,22 +179,7 @@ async fn main() -> Result<()> {
             None => println!("  dir    : n0 default"),
         }
         println!("  receiver: viroh-receiver {node_id}");
-
-        // Optional: self-register with a fleet (needs the node id, hence the iroh door).
-        if let Some(base) = args.register_url.clone() {
-            let mut transports = vec!["iroh".to_string()];
-            if do_wt {
-                let host = args.sans.first().cloned().unwrap_or_else(|| "localhost".into());
-                transports.push(format!("wt-direct:https://{host}:{}", args.wt_port));
-            }
-            let name = args.name.clone();
-            let token = args.register_token.clone();
-            let nid = node_id.clone();
-            println!("  reg    : registering with fleet {base} (heartbeat 20s)");
-            tokio::spawn(register_loop(base, token, name, nid, transports));
-        } else if args.register_token.is_some() {
-            eprintln!("  reg    : --register-token given without --register-url; skipping registration");
-        }
+        node_id_opt = Some(node_id);
 
         let meta = meta.clone();
         handles.push(tokio::spawn(async move {
@@ -211,8 +200,6 @@ async fn main() -> Result<()> {
                 });
             }
         }));
-    } else if args.register_url.is_some() {
-        eprintln!("[reg] --register-url requires the iroh door (a node id); enable it with --iroh (or drop --wt).");
     }
 
     // -------------------- direct WebTransport door --------------------
@@ -251,6 +238,8 @@ async fn main() -> Result<()> {
             }
         }
         println!("  [wt]   NOTE   : this UDP port must be reachable by the browser.");
+        wt_url = Some(format!("https://{host}:{}", args.wt_port));
+        wt_hash = hash_b64;
 
         let meta = meta.clone();
         handles.push(tokio::spawn(async move {
@@ -278,6 +267,34 @@ async fn main() -> Result<()> {
                 });
             }
         }));
+    }
+
+    // Self-register with a fleet (works with either door — the iroh node id and/or
+    // the WebTransport-direct url+hash, whichever we have).
+    if let Some(base) = args.register_url.clone() {
+        if node_id_opt.is_some() || wt_url.is_some() {
+            let mut transports = Vec::new();
+            if node_id_opt.is_some() {
+                transports.push("iroh".to_string());
+            }
+            if let Some(u) = &wt_url {
+                transports.push(format!("wt-direct:{u}"));
+            }
+            println!("  reg    : registering with fleet {base} (heartbeat 20s)");
+            tokio::spawn(register_loop(
+                base,
+                args.register_token.clone(),
+                args.name.clone(),
+                node_id_opt.clone(),
+                wt_url.clone(),
+                wt_hash.clone(),
+                transports,
+            ));
+        } else {
+            eprintln!("[reg] nothing to register — enable a door with --iroh and/or --wt");
+        }
+    } else if args.register_token.is_some() {
+        eprintln!("[reg] --register-token given without --register-url; skipping registration");
     }
 
     println!();
@@ -340,11 +357,14 @@ async fn stream_video<W: AsyncWriteExt + Unpin>(
 
 /// Periodically POSTs this sender to a fleet's `/api/register` so it appears in the
 /// dashboard as an unmanaged source. The fleet expires the entry if heartbeats stop.
+#[allow(clippy::too_many_arguments)]
 async fn register_loop(
     base: String,
     token: Option<String>,
     name: String,
-    node_id: String,
+    node_id: Option<String>,
+    wt_url: Option<String>,
+    wt_hash: Option<String>,
     transports: Vec<String>,
 ) {
     let url = format!("{}/api/register", base.trim_end_matches('/'));
@@ -355,12 +375,18 @@ async fn register_loop(
             return;
         }
     };
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "name": name,
-        "node_id": node_id,
         "transports": transports,
         "tags": [],
     });
+    if let Some(nid) = &node_id {
+        body["node_id"] = serde_json::json!(nid);
+    }
+    if let Some(u) = &wt_url {
+        // wt-direct address + (self-signed) cert hash the browser pins.
+        body["wt"] = serde_json::json!({ "url": u, "hash": wt_hash });
+    }
     loop {
         let mut req = client.post(&url).json(&body);
         if let Some(t) = &token {

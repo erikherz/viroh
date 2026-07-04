@@ -133,13 +133,26 @@ struct AgentView {
     managed: bool,
     /// Advertised transports, e.g. ["iroh", "wt-direct:https://host:4433"].
     transports: Vec<String>,
+    /// Direct-WebTransport address a browser can dial (registered senders only).
+    wt_url: Option<String>,
+    /// SHA-256 cert hash to pin for `wt_url` when it's a self-signed sender.
+    wt_hash: Option<String>,
+}
+
+/// A WebTransport-direct endpoint a registered sender advertises.
+#[derive(Clone, Deserialize)]
+struct WtDirect {
+    url: String,
+    #[serde(default)]
+    hash: Option<String>,
 }
 
 /// A sender that registered itself with the fleet (unmanaged). Kept alive by
 /// heartbeats to `/api/register`; expired after [`EXTERNAL_TTL_SECS`] of silence.
 struct ExternalSender {
     name: String,
-    node_id: String,
+    node_id: Option<String>,
+    wt: Option<WtDirect>,
     transports: Vec<String>,
     tags: Vec<String>,
     first_seen: String,
@@ -314,7 +327,10 @@ async fn list_agents(State(state): State<AppState>) -> Json<Vec<AgentView>> {
 #[derive(Deserialize)]
 struct RegisterReq {
     name: String,
-    node_id: String,
+    #[serde(default)]
+    node_id: Option<String>,
+    #[serde(default)]
+    wt: Option<WtDirect>,
     #[serde(default)]
     transports: Vec<String>,
     #[serde(default)]
@@ -323,28 +339,47 @@ struct RegisterReq {
 
 /// Upsert an externally-run sender into the catalog. Token-gated like the rest of
 /// `/api/*`, so a sender must present the fleet token to register. Idempotent: the
-/// sender re-POSTs on a heartbeat to stay listed.
+/// sender re-POSTs on a heartbeat to stay listed. Keyed by node id when present
+/// (an iroh sender), else by the wt-direct url (a WebTransport-only sender).
 async fn register_source(
     State(state): State<AppState>,
     Json(req): Json<RegisterReq>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let node_id = req.node_id.trim().to_string();
-    if node_id.len() != 64 || !node_id.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(ApiError::BadRequest(
-            "node_id must be a 64-char hex EndpointId".into(),
-        ));
+    let node_id = req.node_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    if let Some(nid) = &node_id {
+        if nid.len() != 64 || !nid.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(ApiError::BadRequest(
+                "node_id must be a 64-char hex EndpointId".into(),
+            ));
+        }
     }
+    // Key: node id if we have one, else the wt-direct url. One of the two is required.
+    let key = node_id
+        .clone()
+        .or_else(|| req.wt.as_ref().map(|w| w.url.clone()));
+    let key = match key {
+        Some(k) => k,
+        None => {
+            return Err(ApiError::BadRequest(
+                "need a node_id (iroh) or wt.url (WebTransport-direct)".into(),
+            ))
+        }
+    };
+
     let now = chrono::Utc::now();
     let mut ext = state.inner.external.lock().unwrap();
-    let entry = ext.entry(node_id.clone()).or_insert_with(|| ExternalSender {
+    let entry = ext.entry(key).or_insert_with(|| ExternalSender {
         name: req.name.clone(),
         node_id: node_id.clone(),
+        wt: None,
         transports: Vec::new(),
         tags: Vec::new(),
         first_seen: now.to_rfc3339(),
         last_seen: now,
     });
     entry.name = req.name;
+    entry.node_id = node_id;
+    entry.wt = req.wt;
     entry.transports = req.transports;
     entry.tags = req.tags;
     entry.last_seen = now;
@@ -619,6 +654,8 @@ fn view_of(agent: &Agent) -> AgentView {
         log_tail: rt.logs.iter().rev().take(6).rev().cloned().collect(),
         managed: true,
         transports: vec!["iroh".to_string()],
+        wt_url: None,
+        wt_hash: None,
     }
 }
 
@@ -632,12 +669,14 @@ fn external_view(e: &ExternalSender) -> AgentView {
         width: 0,
         height: 0,
         status: "registered".to_string(),
-        node_id: Some(e.node_id.clone()),
+        node_id: e.node_id.clone(),
         pid: None,
         started_at: e.first_seen.clone(),
         log_tail: Vec::new(),
         managed: false,
         transports: e.transports.clone(),
+        wt_url: e.wt.as_ref().map(|w| w.url.clone()),
+        wt_hash: e.wt.as_ref().and_then(|w| w.hash.clone()),
     }
 }
 
