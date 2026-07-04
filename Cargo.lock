@@ -4223,6 +4223,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing-subscriber",
+ "url",
  "zune-jpeg",
 ]
 

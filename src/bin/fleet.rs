@@ -25,11 +25,13 @@ use axum::{
     Json, Router,
 };
 use clap::Parser;
+use iroh::address_lookup::{PkarrPublisher, PkarrResolver};
 use iroh::{endpoint::presets, Endpoint, EndpointId, RelayMap, RelayMode};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::oneshot;
+use url::Url;
 
 use viroh::{read_frame, read_meta, ALPN};
 
@@ -63,6 +65,11 @@ struct Args {
     /// Custom iroh relay URL passed to every agent (e.g. https://server.viroh.net).
     #[arg(long)]
     relay_url: Option<String>,
+    /// Custom discovery directory (pkarr relay URL, e.g.
+    /// https://directory.viroh.net/pkarr) passed to every agent. When set, agents
+    /// publish and resolve node info ONLY through this directory instead of n0's.
+    #[arg(long)]
+    pkarr_relay: Option<String>,
     /// Base URL of a `viroh-relay` that bridges senders to browsers over
     /// WebTransport (e.g. https://public.viroh.net:4433). When set, the dashboard
     /// shows a "watch (wt)" button linking to `<url>/watch/<node-id>`. Omit to hide it.
@@ -133,6 +140,7 @@ struct Inner {
     sender_bin: PathBuf,
     token: Option<String>,
     relay_url: Option<String>,
+    pkarr_relay: Option<String>,
     wt_relay_url: Option<String>,
     wt_relay_hash: Option<String>,
     /// Our own iroh client endpoint, used to dial senders for the browser bridge.
@@ -166,6 +174,15 @@ async fn main() -> Result<()> {
             .map_err(|e| anyhow::anyhow!("invalid --relay-url {url}: {e}"))?;
         ep_builder = ep_builder.relay_mode(RelayMode::Custom(map));
     }
+    if let Some(pkarr) = &args.pkarr_relay {
+        let url: Url = pkarr
+            .parse()
+            .map_err(|e| anyhow::anyhow!("invalid --pkarr-relay {pkarr}: {e}"))?;
+        ep_builder = ep_builder
+            .clear_address_lookup()
+            .address_lookup(PkarrPublisher::builder(url.clone()))
+            .address_lookup(PkarrResolver::builder(url));
+    }
     let endpoint = ep_builder
         .bind()
         .await
@@ -178,6 +195,7 @@ async fn main() -> Result<()> {
             sender_bin,
             token: args.token,
             relay_url: args.relay_url,
+            pkarr_relay: args.pkarr_relay,
             wt_relay_url: args.wt_relay_url,
             wt_relay_hash: args.wt_relay_hash,
             endpoint,
@@ -433,6 +451,9 @@ fn spawn_agent(state: &AppState, id: u64, cfg: &AgentCfg) -> Result<Arc<Mutex<Ru
         .arg(cfg.height.to_string());
     if let Some(url) = &state.inner.relay_url {
         cmd.arg("--relay-url").arg(url);
+    }
+    if let Some(pkarr) = &state.inner.pkarr_relay {
+        cmd.arg("--pkarr-relay").arg(pkarr);
     }
     cmd.stdout(Stdio::piped())
         .stderr(Stdio::piped())

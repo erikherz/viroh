@@ -8,7 +8,9 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use clap::Parser;
 use crossterm::{cursor, event, execute, terminal};
+use iroh::address_lookup::{PkarrPublisher, PkarrResolver};
 use iroh::{endpoint::presets, Endpoint, EndpointId, RelayMap, RelayMode};
+use url::Url;
 
 use viroh::{read_frame, read_meta, render, render::ColorMode, video, ALPN};
 
@@ -20,6 +22,11 @@ struct Args {
     /// Use a custom iroh relay (e.g. https://server.viroh.net) instead of n0's.
     #[arg(long)]
     relay_url: Option<String>,
+    /// Use a custom discovery directory — a pkarr relay URL, e.g.
+    /// https://directory.viroh.net/pkarr — instead of n0's. The sender's node
+    /// info is resolved ONLY through this directory.
+    #[arg(long)]
+    pkarr_relay: Option<String>,
     /// Color output mode. `auto` uses 24-bit if $COLORTERM advertises it, else
     /// 256-color (correct on macOS Terminal, which lacks 24-bit support).
     #[arg(long, value_enum, default_value_t = ColorArg::Auto)]
@@ -69,6 +76,16 @@ async fn main() -> Result<()> {
         let map = RelayMap::try_from_iter([url.as_str()])
             .map_err(|e| anyhow::anyhow!("invalid --relay-url {url}: {e}"))?;
         builder = builder.relay_mode(RelayMode::Custom(map));
+    }
+    if let Some(pkarr) = &args.pkarr_relay {
+        // Replace n0's discovery with our own directory: resolve the sender there only.
+        let url: Url = pkarr
+            .parse()
+            .map_err(|e| anyhow::anyhow!("invalid --pkarr-relay {pkarr}: {e}"))?;
+        builder = builder
+            .clear_address_lookup()
+            .address_lookup(PkarrPublisher::builder(url.clone()))
+            .address_lookup(PkarrResolver::builder(url));
     }
     let ep = builder.bind().await?;
     eprintln!("connecting to {id} ...");

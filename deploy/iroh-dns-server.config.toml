@@ -1,0 +1,43 @@
+# Standard self-hosted iroh discovery directory for directory.viroh.net.
+#
+# This is the STANDARD (dedicated-host) layout: DNS on 53 and the pkarr publish +
+# DoH endpoint on HTTPS 443 with its own Let's Encrypt cert via ACME — mirroring
+# iroh-dns-server's own config.prod.toml, and how n0 runs dns.iroh.link.
+#
+# Run:  iroh-dns-server --config deploy/iroh-dns-server.config.toml
+#
+# Requires a DEDICATED box (nothing else on 80/443/53 — so NOT the box that runs
+# iroh-relay, which owns 80/443). Prerequisites, all console actions:
+#   1. Stable public IP — an Elastic IP (the directory's address must not change).
+#   2. AWS security group inbound: UDP+TCP 53, TCP 443, TCP 80 (80 for ACME).
+#   3. Cloudflare (viroh.net zone): delegate directory.viroh.net to this box —
+#        ns1.viroh.net  A   <BOX_PUBLIC_IP>          (DNS-only, not proxied)
+#        directory.viroh.net  NS  ns1.viroh.net
+#      and keep an A record so ACME can validate during first issuance.
+#   4. Set rr_a below to <BOX_PUBLIC_IP>.
+#
+# NOTE: Ubuntu runs systemd-resolved, which binds 127.0.0.53:53. Binding DNS to
+# 0.0.0.0:53 collides with it — either disable the resolved stub
+# (DNSStubListener=no) or set dns.bind_addr to this box's primary interface IP.
+
+pkarr_put_rate_limit = "smart"
+data_dir = "/home/ubuntu/iroh-dns-data"
+
+[https]
+port = 443
+domains = ["directory.viroh.net"]
+cert_mode = "lets_encrypt"
+letsencrypt_prod = true
+letsencrypt_contact = "erik@vivoh.com"
+
+[dns]
+port = 53
+# bind_addr = "<this box's private/eth0 IP>"   # uncomment if systemd-resolved holds :53
+default_soa = "directory.viroh.net hostmaster.directory.viroh.net 0 10800 3600 604800 3600"
+default_ttl = 30
+origins = ["directory.viroh.net.", "."]
+rr_a = "BOX_PUBLIC_IP"          # the dedicated host's Elastic IP
+rr_ns = "ns1.viroh.net."
+
+[mainline]
+enabled = false

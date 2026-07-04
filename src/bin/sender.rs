@@ -5,8 +5,10 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use clap::Parser;
+use iroh::address_lookup::{PkarrPublisher, PkarrResolver};
 use iroh::{endpoint::presets, endpoint::Connection, Endpoint, RelayMap, RelayMode};
 use tokio::time::sleep;
+use url::Url;
 
 use viroh::{video, video::TimecodeSource, write_frame, write_meta, StreamMeta, ALPN, FPS, HEIGHT, WIDTH};
 
@@ -19,6 +21,11 @@ struct Args {
     /// Use a custom iroh relay (e.g. https://server.viroh.net) instead of n0's.
     #[arg(long)]
     relay_url: Option<String>,
+    /// Use a custom discovery directory — a pkarr relay URL, e.g.
+    /// https://directory.viroh.net/pkarr — instead of n0's. Our node info is
+    /// published and resolved ONLY through this directory.
+    #[arg(long)]
+    pkarr_relay: Option<String>,
     /// Frames per second.
     #[arg(long, default_value_t = FPS)]
     fps: u32,
@@ -50,6 +57,16 @@ async fn main() -> Result<()> {
             .map_err(|e| anyhow::anyhow!("invalid --relay-url {url}: {e}"))?;
         builder = builder.relay_mode(RelayMode::Custom(map));
     }
+    if let Some(pkarr) = &args.pkarr_relay {
+        // Replace n0's discovery with our own directory: publish + resolve there only.
+        let url: Url = pkarr
+            .parse()
+            .map_err(|e| anyhow::anyhow!("invalid --pkarr-relay {pkarr}: {e}"))?;
+        builder = builder
+            .clear_address_lookup()
+            .address_lookup(PkarrPublisher::builder(url.clone()))
+            .address_lookup(PkarrResolver::builder(url));
+    }
     let ep = builder.bind().await?;
 
     // Wait until we have a home relay so discovery can publish our address.
@@ -80,6 +97,10 @@ async fn main() -> Result<()> {
     match &args.relay_url {
         Some(url) => println!("  relay  : {url} (custom)"),
         None => println!("  relay  : n0 default"),
+    }
+    match &args.pkarr_relay {
+        Some(url) => println!("  dir    : {url} (custom)"),
+        None => println!("  dir    : n0 default"),
     }
     println!();
     println!("Start a receiver with:");
