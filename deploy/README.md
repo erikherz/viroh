@@ -59,8 +59,8 @@ viroh-fleet    --relay-url https://server.viroh.net   # forwarded to every agent
 
 ## 2b. WebTransport browser playback (`viroh-wt`)
 
-Lets browsers watch senders over WebTransport with **no Vivoh service in the video
-path**. See [`../docs/browser-transport.md`](../docs/browser-transport.md).
+Lets browsers watch senders over WebTransport with **no third-party service in the
+video path**. See [`../docs/browser-transport.md`](../docs/browser-transport.md).
 
 **Self-hosted relay for NAT'd senders** (Type B) — runs on `directory.viroh.net`
 (its Let's Encrypt cert is already on the box):

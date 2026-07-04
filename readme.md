@@ -246,9 +246,9 @@ sudo ./target/release/viroh-fleet \
 
 ## Watch in a browser over WebTransport (`viroh-wt`)
 
-The `viroh-wt` crate adds browser playback that **keeps Vivoh out of the video
-path** — the pixels go device→browser (or device→*your* relay→browser) and nothing
-else sees them. Verified in Chrome 148. Two sender types cover the two networking
+The `viroh-wt` crate adds browser playback with **no third-party service in the
+video path** — the pixels go device→browser (or device→*your* relay→browser) and
+nothing else sees them. Verified in Chrome 148. Two sender types cover the two networking
 cases (design + the peer-to-peer NAT-traversal story in
 [`docs/browser-transport.md`](docs/browser-transport.md)):
 
@@ -302,32 +302,38 @@ and each agent gets a **`watch (wt)`** button next to its MJPEG `watch` button.
 > **expired** cert and browsers reject it. Restart to rotate and re-publish the hash;
 > automatic in-process rotation is a TODO.
 
-## Self-hosting your own iroh directory + relay
+## Self-hosting the relay (the directory is on the roadmap)
 
-You can run the two shared pieces yourself instead of using number 0's, giving you
-a fully independent iroh network. You need a public host with a DNS name and TLS
-cert — exactly what `server.viroh.net` has.
+The relay and the discovery directory are the two shared pieces. **The relay you can
+self-host and use today; the directory you can run, but clients can't be pointed at it
+yet** — so discovery still goes through n0. You need a public host with a DNS name and
+TLS cert (exactly what `server.viroh.net` has).
 
-1. **DNS directory** ([`iroh-dns-server`](https://crates.io/crates/iroh-dns-server)) —
-   the pkarr/DNS server that maps EndpointIds → addresses:
+**Relay** ([`iroh-relay`](https://crates.io/crates/iroh-relay) built with the `server`
+feature). A live one runs on `server.viroh.net`; point any binary at it with
+`--relay-url https://server.viroh.net` (sender, receiver, and fleet all accept it):
 
-   ```sh
-   cargo install iroh-dns-server
-   iroh-dns-server --help   # configure the http(s) + DNS ports and your zone
-   ```
+```sh
+cargo install iroh-relay --features server
+iroh-relay --help        # point it at your Let's Encrypt cert/key
+```
 
-2. **Relay** ([`iroh-relay`](https://crates.io/crates/iroh-relay) built with the
-   `server` feature):
+See `deploy/` for the systemd unit + config used on `server.viroh.net`. This gives you
+an independent **data path** — your relay carries the traffic, n0's carries none.
 
-   ```sh
-   cargo install iroh-relay --features server
-   iroh-relay --help        # point it at the Let's Encrypt cert/key
-   ```
+**Directory** ([`iroh-dns-server`](https://crates.io/crates/iroh-dns-server)) — the
+pkarr/DNS server that maps EndpointIds → addresses. You can run it, but there is **no
+client-side flag to select a custom directory yet** (on the roadmap), so senders and
+receivers still publish and resolve through n0's `dns.iroh.link` regardless. Until that
+flag lands, running your own directory doesn't change client behavior.
 
-3. **Point clients at your infra.** See `deploy/` for the systemd units and config
-   used on `server.viroh.net`. (Client-side flags to select a custom relay/DNS are
-   on the roadmap; today the servers are configured and run here, and clients use
-   the `N0` defaults.)
+```sh
+cargo install iroh-dns-server
+iroh-dns-server --help   # configure the http(s) + DNS ports and your zone
+```
+
+So today: an independent relay, but n0 for discovery. A *fully* independent network
+waits on the directory-selection flag.
 
 ---
 

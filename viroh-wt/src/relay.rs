@@ -3,7 +3,7 @@
 //! iroh; the browser connects to the relay over WebTransport.
 //!
 //! Runs on the **customer's** box with the **customer's own** Let's Encrypt cert —
-//! no Vivoh-operated service in the path. Built on `web-transport-quinn` (MoQ stack).
+//! no third-party service in the path. Built on `web-transport-quinn` (MoQ stack).
 //!
 //! Browser URL: `https://<relay-host>:<port>/watch/<sender-node-id>`
 

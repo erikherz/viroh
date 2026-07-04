@@ -2,7 +2,7 @@
 
 > Status: **working and verified end-to-end in Chrome 148 (2026-07-03).** This is the
 > design of record for how a browser watches a viroh sender. Guiding principle:
-> **no Vivoh-operated service is ever in the video path.** Customers own the only box
+> **no third-party service is ever in the video path.** Customers own the only box
 > that can see or relay their frames. There is nothing external to fail, meter,
 > subpoena, or MITM.
 
@@ -10,19 +10,19 @@
 
 A sender can be a random DHCP device — a security camera, an IoT sensor, a laptop —
 and someone can watch its live video **in a browser** without the pixels transiting a
-service Vivoh runs. Two paths make that true:
+service anyone else runs. Two paths make that true:
 
 1. **Direct when possible.** If the sender is publicly reachable, the browser speaks
    **WebTransport (HTTP/3 / QUIC)** *straight to the sender*. No relay, no gateway.
 2. **Customer-owned relay when not.** If the sender is behind NAT (the common case),
    the customer runs **`viroh-relay`** — open-source Rust, on a box they control, with
    their own Let's Encrypt cert. The sender reaches the relay over **iroh**, which does
-   the peer-to-peer NAT traversal (see below). Still no Vivoh service in the path.
+   the peer-to-peer NAT traversal (see below). Still no third-party service in the path.
 
-Contrast with relay-as-a-service: there every customer's frames cross Vivoh servers (a
-failure point, a cost center, a party that *could* MITM). Shipping the relay as
-software the customer runs removes Vivoh from the trust equation. That's the product
-distinction.
+Contrast with relay-as-a-service: there every customer's frames cross the vendor's
+servers (a failure point, a cost center, a party that *could* MITM). Shipping the relay
+as software the customer runs removes any third party from the trust equation. That's
+the product distinction.
 
 ## The peer-to-peer story: reaching a sender that doesn't know its own IP
 
@@ -101,7 +101,7 @@ Sender (NAT'd) ──iroh QUIC (E2E, relayed→direct)──▶ viroh-relay (pub
 - `viroh-relay` terminates browser **WebTransport** (real LE cert) and bridges frames
   from the iroh side. Run it with `--relay-url <same iroh relay the senders use>` so
   discovery and connectivity line up.
-- The relay is **the customer's**, open-source, self-hosted. Vivoh operates nothing.
+- The relay is **the customer's**, open-source, self-hosted. No third party operates anything.
 
 ## The critical wire detail: the browser opens the stream
 
