@@ -1,9 +1,17 @@
-//! viroh-wt-sender — **Type A**: a WebTransport server that streams the viroh
-//! Motion-JPEG protocol *straight to a browser*, with **no relay or gateway in
-//! the path**. The browser pins our self-signed cert via `serverCertificateHashes`.
+//! `viroh-sender` — one sender, up to **two doors**, one encoder:
 //!
-//! Built on the MoQ-ecosystem `web-transport-quinn` stack, which tracks the current
-//! WebTransport-over-HTTP/3 draft that browsers speak. See `docs/browser-transport.md`.
+//!  * **native iroh** (QUIC + `viroh/mjpeg/1` ALPN) — for `viroh-receiver`, the
+//!    WebTransport bridge, and remote viewers (NAT-traversed via a relay/directory).
+//!  * **direct WebTransport** (HTTP/3) — for a browser that can already *reach* the
+//!    sender (same LAN, a public port), trusting it via a self-signed cert hash.
+//!
+//! By default it serves **native iroh only** (the fleet / peer-to-peer case). Add
+//! `--wt` to also serve browsers directly, or `--wt` alone for WebTransport only.
+//! On a LAN the WebTransport door is the best path: no NAT, so no relay, no
+//! directory, no hole-punch — the video never leaves the network.
+//!
+//! Optional `--register-url` self-registers the sender with a fleet so it shows up
+//! in the dashboard alongside fleet-managed agents.
 
 use std::net::{Ipv6Addr, SocketAddr};
 use std::sync::Arc;
@@ -11,32 +19,65 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use clap::Parser;
+use iroh::address_lookup::{PkarrPublisher, PkarrResolver};
+use iroh::{endpoint::presets, endpoint::Connection, Endpoint, RelayMap, RelayMode};
+use tokio::io::AsyncWriteExt;
 use tokio::time::sleep;
+use url::Url;
 use web_transport_quinn::Session;
 
-use viroh::{video, video::TimecodeSource, StreamMeta, FPS, HEIGHT, WIDTH};
+use viroh::{video, video::TimecodeSource, StreamMeta, ALPN, FPS, HEIGHT, WIDTH};
 
 #[derive(Parser, Debug, Clone)]
-#[command(about = "Stream synthetic timecode video directly to browsers over WebTransport")]
+#[command(about = "viroh sender: native iroh and/or direct WebTransport, one encoder")]
 struct Args {
-    /// Agent name, sent to the browser in the stream metadata.
-    #[arg(long, default_value = "viroh-wt")]
+    /// Agent name, sent to every viewer in the stream metadata.
+    #[arg(long, default_value = "viroh")]
     name: String,
-    /// UDP port to serve WebTransport (HTTP/3) on.
-    #[arg(long, default_value_t = 4433)]
-    port: u16,
-    /// Hostname/IP(s) the cert is valid for. With `serverCertificateHashes` the
-    /// browser pins by hash, so this is informational, but include the real host.
+
+    // ----- transport doors (neither given => native iroh only) -----
+    /// Serve native iroh receivers (QUIC + ALPN). This is the default door.
+    #[arg(long)]
+    iroh: bool,
+    /// Also serve browsers directly over WebTransport (HTTP/3).
+    #[arg(long)]
+    wt: bool,
+
+    // ----- iroh door -----
+    /// Custom iroh relay URL (e.g. https://server.viroh.net) instead of n0's.
+    #[arg(long)]
+    relay_url: Option<String>,
+    /// Custom discovery directory (pkarr relay URL, e.g.
+    /// https://directory.viroh.net/pkarr) instead of n0's. Publishes + resolves ONLY there.
+    #[arg(long)]
+    pkarr_relay: Option<String>,
+
+    // ----- WebTransport door -----
+    /// UDP port for direct WebTransport (HTTP/3).
+    #[arg(long = "wt-port", default_value_t = 4433)]
+    wt_port: u16,
+    /// Hostname/IP(s) the cert is valid for. On a LAN, set this to the sender's LAN
+    /// IP so the browser can reach it (e.g. --san 192.168.1.50).
     #[arg(long = "san", default_values_t = [String::from("localhost")])]
     sans: Vec<String>,
-    /// TLS fullchain PEM (e.g. Let's Encrypt). If given with --key, the browser
-    /// validates the cert normally and NO cert hash is needed. Preferred when the
-    /// sender has a real cert for its hostname (like moq relays on :443).
+    /// TLS fullchain PEM. With --key, the browser validates normally (no hash).
+    /// Omit both for a self-signed cert the browser pins via serverCertificateHashes.
     #[arg(long)]
     cert: Option<String>,
     /// TLS private key PEM (paired with --cert).
     #[arg(long)]
     key: Option<String>,
+
+    // ----- fleet self-registration (optional; requires the iroh door) -----
+    /// Fleet base URL to self-register with, e.g. https://server.viroh.net:8443.
+    /// The fleet lists this sender as an (unmanaged) source it can serve to browsers.
+    #[arg(long)]
+    register_url: Option<String>,
+    /// Bearer token for the fleet's /api/register endpoint.
+    #[arg(long)]
+    register_token: Option<String>,
+
+    // ----- frame generation -----
     /// Frames per second.
     #[arg(long, default_value_t = FPS)]
     fps: u32,
@@ -71,18 +112,12 @@ async fn main() -> Result<()> {
 
     let args = Args::parse();
 
-    // Real CA cert (browser validates normally, no hash) when --cert/--key given;
-    // otherwise a self-signed cert the browser pins via serverCertificateHashes.
-    let (chain, key, hash_b64) = match (&args.cert, &args.key) {
-        (Some(cert), Some(key)) => {
-            let (chain, key) = viroh_wt::load_pem(cert, key)?;
-            (chain, key, None)
-        }
-        _ => {
-            let id = viroh_wt::self_signed(&args.sans).context("generating self-signed identity")?;
-            (id.chain, id.key, Some(id.hash_b64))
-        }
-    };
+    // Default door is native iroh (fleet / P2P). `--wt` adds (or, alone, selects) the
+    // browser-direct door.
+    let (mut do_iroh, do_wt) = (args.iroh, args.wt);
+    if !do_iroh && !do_wt {
+        do_iroh = true;
+    }
 
     let cfg = FrameCfg {
         fps: args.fps,
@@ -99,77 +134,184 @@ async fn main() -> Result<()> {
         fps: args.fps,
     });
 
-    let endpoint = viroh_wt::wt_server_endpoint(
-        SocketAddr::from((Ipv6Addr::UNSPECIFIED, args.port)),
-        chain,
-        key,
-    )
-    .context("starting WebTransport endpoint")?;
-
-    let host = args.sans.first().cloned().unwrap_or_else(|| "localhost".into());
-    println!("viroh WebTransport sender ready (Type A: direct, no relay).");
-    println!("  name     : {}", args.name);
-    println!("  listen   : udp/{}  (HTTP/3, web-transport-quinn)", args.port);
-    println!("  url      : https://{host}:{}", args.port);
+    println!("viroh sender ready.");
+    println!("  name   : {}", args.name);
     println!(
-        "  source   : {}x{} @ {}fps jpeg q{}",
+        "  source : {}x{} @ {}fps jpeg q{}",
         args.width, args.height, args.fps, args.quality
     );
-    match &hash_b64 {
-        Some(hash) => {
-            println!("  cert     : self-signed (browser pins the hash)");
-            println!("  certhash : {hash}");
-            println!("  player   : https://viroh.net/wt?url=https://{host}:{}&hash={hash}", args.port);
-            println!("  NOTE     : self-signed cert valid <=14 days — restart to rotate.");
-        }
-        None => {
-            println!("  cert     : CA-trusted (real cert; browser validates normally)");
-            println!("  player   : https://viroh.net/wt?url=https://{host}:{}", args.port);
-        }
-    }
-    println!("  NOTE     : this UDP port must be reachable by the browser (open the AWS SG for public use).");
-    println!();
-    println!("Waiting for browsers (Ctrl-C to quit)...");
 
-    while let Some(incoming) = endpoint.accept().await {
-        let meta = meta.clone();
-        tokio::spawn(async move {
-            let session = match viroh_wt::wt_accept(incoming).await {
-                Ok(request) => match request.ok().await {
-                    Ok(session) => session,
-                    Err(e) => {
-                        eprintln!("- session rejected: {e}");
-                        return;
-                    }
-                },
-                Err(e) => {
-                    eprintln!("- accept failed: {e}");
-                    return;
-                }
-            };
-            println!("+ browser connected");
-            if let Err(e) = serve(session, cfg, meta).await {
-                println!("- browser ended: {e}");
-            } else {
-                println!("- browser disconnected");
+    let mut handles = Vec::new();
+
+    // -------------------- native iroh door --------------------
+    if do_iroh {
+        let mut builder = Endpoint::builder(presets::N0).alpns(vec![ALPN.to_vec()]);
+        if let Some(url) = &args.relay_url {
+            let map = RelayMap::try_from_iter([url.as_str()])
+                .map_err(|e| anyhow::anyhow!("invalid --relay-url {url}: {e}"))?;
+            builder = builder.relay_mode(RelayMode::Custom(map));
+        }
+        if let Some(pkarr) = &args.pkarr_relay {
+            let url: Url = pkarr
+                .parse()
+                .map_err(|e| anyhow::anyhow!("invalid --pkarr-relay {pkarr}: {e}"))?;
+            builder = builder
+                .clear_address_lookup()
+                .address_lookup(PkarrPublisher::builder(url.clone()))
+                .address_lookup(PkarrResolver::builder(url));
+        }
+        let ep = builder.bind().await?;
+        ep.online().await;
+        let node_id = ep.id().to_string();
+
+        // NOTE: the fleet sniffs "node id:" from this line — keep the substring.
+        println!("  node id: {node_id}");
+        match &args.relay_url {
+            Some(url) => println!("  relay  : {url} (custom)"),
+            None => println!("  relay  : n0 default"),
+        }
+        match &args.pkarr_relay {
+            Some(url) => println!("  dir    : {url} (custom)"),
+            None => println!("  dir    : n0 default"),
+        }
+        println!("  receiver: viroh-receiver {node_id}");
+
+        // Optional: self-register with a fleet (needs the node id, hence the iroh door).
+        if let Some(base) = args.register_url.clone() {
+            let mut transports = vec!["iroh".to_string()];
+            if do_wt {
+                let host = args.sans.first().cloned().unwrap_or_else(|| "localhost".into());
+                transports.push(format!("wt-direct:https://{host}:{}", args.wt_port));
             }
-        });
+            let name = args.name.clone();
+            let token = args.register_token.clone();
+            let nid = node_id.clone();
+            println!("  reg    : registering with fleet {base} (heartbeat 20s)");
+            tokio::spawn(register_loop(base, token, name, nid, transports));
+        } else if args.register_token.is_some() {
+            eprintln!("  reg    : --register-token given without --register-url; skipping registration");
+        }
+
+        let meta = meta.clone();
+        handles.push(tokio::spawn(async move {
+            while let Some(incoming) = ep.accept().await {
+                let meta = meta.clone();
+                tokio::spawn(async move {
+                    match incoming.await {
+                        Ok(conn) => {
+                            let peer = conn.remote_id();
+                            println!("+ [iroh] receiver connected: {peer}");
+                            match iroh_serve(conn, cfg, meta).await {
+                                Ok(()) => println!("- [iroh] receiver {peer} disconnected"),
+                                Err(e) => println!("- [iroh] receiver {peer} ended: {e}"),
+                            }
+                        }
+                        Err(e) => eprintln!("[iroh] incoming failed: {e}"),
+                    }
+                });
+            }
+        }));
+    } else if args.register_url.is_some() {
+        eprintln!("[reg] --register-url requires the iroh door (a node id); enable it with --iroh (or drop --wt).");
     }
 
+    // -------------------- direct WebTransport door --------------------
+    if do_wt {
+        // Real CA cert when --cert/--key given; otherwise self-signed + hash pin.
+        let (chain, key, hash_b64) = match (&args.cert, &args.key) {
+            (Some(cert), Some(key)) => {
+                let (chain, key) = viroh_wt::load_pem(cert, key)?;
+                (chain, key, None)
+            }
+            _ => {
+                let id = viroh_wt::self_signed(&args.sans).context("generating self-signed identity")?;
+                (id.chain, id.key, Some(id.hash_b64))
+            }
+        };
+        let endpoint = viroh_wt::wt_server_endpoint(
+            SocketAddr::from((Ipv6Addr::UNSPECIFIED, args.wt_port)),
+            chain,
+            key,
+        )
+        .context("starting WebTransport endpoint")?;
+
+        let host = args.sans.first().cloned().unwrap_or_else(|| "localhost".into());
+        println!("  [wt]   listen : udp/{} (HTTP/3)", args.wt_port);
+        println!("  [wt]   url    : https://{host}:{}", args.wt_port);
+        match &hash_b64 {
+            Some(hash) => {
+                println!("  [wt]   cert   : self-signed (browser pins the hash)");
+                println!("  [wt]   certhash: {hash}");
+                println!("  [wt]   player : https://viroh.net/wt?url=https://{host}:{}&hash={hash}", args.wt_port);
+                println!("  [wt]   NOTE   : self-signed cert valid <=14 days — restart to rotate.");
+            }
+            None => {
+                println!("  [wt]   cert   : CA-trusted (browser validates normally)");
+                println!("  [wt]   player : https://viroh.net/wt?url=https://{host}:{}", args.wt_port);
+            }
+        }
+        println!("  [wt]   NOTE   : this UDP port must be reachable by the browser.");
+
+        let meta = meta.clone();
+        handles.push(tokio::spawn(async move {
+            while let Some(incoming) = endpoint.accept().await {
+                let meta = meta.clone();
+                tokio::spawn(async move {
+                    let session = match viroh_wt::wt_accept(incoming).await {
+                        Ok(request) => match request.ok().await {
+                            Ok(session) => session,
+                            Err(e) => {
+                                eprintln!("- [wt] session rejected: {e}");
+                                return;
+                            }
+                        },
+                        Err(e) => {
+                            eprintln!("- [wt] accept failed: {e}");
+                            return;
+                        }
+                    };
+                    println!("+ [wt] browser connected");
+                    match wt_serve(session, cfg, meta).await {
+                        Ok(()) => println!("- [wt] browser disconnected"),
+                        Err(e) => println!("- [wt] browser ended: {e}"),
+                    }
+                });
+            }
+        }));
+    }
+
+    println!();
+    println!("Serving (Ctrl-C to quit)...");
+
+    // Run every enabled door until it stops.
+    for h in handles {
+        let _ = h.await;
+    }
     Ok(())
 }
 
-/// Streams metadata then synthetic frames to one browser until it goes away.
-async fn serve(session: Session, cfg: FrameCfg, meta: Arc<StreamMeta>) -> Result<()> {
-    // The BROWSER opens a bidirectional stream once its WebTransport session is
-    // fully established; we write video to our send half. Opening a *server*-initiated
-    // stream here instead makes Chrome buffer it before the handshake completes,
-    // trip WEBTRANSPORT_BUFFERED_STREAMS_LIMIT, and fail with "Opening handshake
-    // failed" ~4s later. moq-relay works because its data flow is client-initiated.
-    let (mut send, _recv) = session.accept_bi().await?;
+/// Serves one native iroh receiver over a fresh uni-stream.
+async fn iroh_serve(conn: Connection, cfg: FrameCfg, meta: Arc<StreamMeta>) -> Result<()> {
+    let mut send = conn.open_uni().await?;
+    stream_video(&mut send, cfg, meta).await
+}
 
-    // Reuse the exact viroh wire protocol: StreamMeta then [u32 len][jpeg] frames.
-    viroh::write_meta(&mut send, &meta).await?;
+/// Serves one browser over the WebTransport session's browser-initiated bi-stream.
+async fn wt_serve(session: Session, cfg: FrameCfg, meta: Arc<StreamMeta>) -> Result<()> {
+    // The browser opens the stream once its session is ready (a server-initiated
+    // stream would trip Chrome's buffered-streams limit — see the relay/browser notes).
+    let (mut send, _recv) = session.accept_bi().await?;
+    stream_video(&mut send, cfg, meta).await
+}
+
+/// The one encoder: metadata handshake, then `[u32 len][jpeg]` frames, over any
+/// writer (iroh uni-stream or WebTransport send-half — both are `AsyncWrite`).
+async fn stream_video<W: AsyncWriteExt + Unpin>(
+    w: &mut W,
+    cfg: FrameCfg,
+    meta: Arc<StreamMeta>,
+) -> Result<()> {
+    viroh::write_meta(w, &meta).await?;
 
     let mut src = TimecodeSource::new(cfg.width, cfg.height, cfg.fps);
     let start = Instant::now();
@@ -180,8 +322,8 @@ async fn serve(session: Session, cfg: FrameCfg, meta: Arc<StreamMeta>) -> Result
         let frame = src.render(start.elapsed().as_millis());
         let jpeg = video::encode_jpeg(&frame, cfg.quality)?;
 
-        // A write error means the browser hung up; that's a normal exit.
-        if viroh::write_frame(&mut send, &jpeg).await.is_err() {
+        // A write error means the viewer hung up; that's a normal exit.
+        if viroh::write_frame(w, &jpeg).await.is_err() {
             break;
         }
 
@@ -193,6 +335,42 @@ async fn serve(session: Session, cfg: FrameCfg, meta: Arc<StreamMeta>) -> Result
             next = now;
         }
     }
-
     Ok(())
+}
+
+/// Periodically POSTs this sender to a fleet's `/api/register` so it appears in the
+/// dashboard as an unmanaged source. The fleet expires the entry if heartbeats stop.
+async fn register_loop(
+    base: String,
+    token: Option<String>,
+    name: String,
+    node_id: String,
+    transports: Vec<String>,
+) {
+    let url = format!("{}/api/register", base.trim_end_matches('/'));
+    let client = match reqwest::Client::builder().build() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("[reg] client build failed: {e}");
+            return;
+        }
+    };
+    let body = serde_json::json!({
+        "name": name,
+        "node_id": node_id,
+        "transports": transports,
+        "tags": [],
+    });
+    loop {
+        let mut req = client.post(&url).json(&body);
+        if let Some(t) = &token {
+            req = req.bearer_auth(t);
+        }
+        match req.send().await {
+            Ok(r) if r.status().is_success() => {}
+            Ok(r) => eprintln!("[reg] fleet returned {}", r.status()),
+            Err(e) => eprintln!("[reg] {e}"),
+        }
+        sleep(Duration::from_secs(20)).await;
+    }
 }

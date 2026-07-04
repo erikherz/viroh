@@ -76,7 +76,7 @@ Browsers watch a sender at `https://directory.viroh.net:4433/watch/<node-id>`.
 **Public-IP direct sender** (Type A) — no relay at all:
 
 ```sh
-target/release/viroh-wt-sender --port 4433 --san server.viroh.net
+target/release/viroh-sender --wt --wt-port 4433 --san server.viroh.net
 # prints url + certhash; open the fleet-hosted player:
 #   https://server.viroh.net:8443/wt?url=https://server.viroh.net:4433&hash=<certhash>
 ```

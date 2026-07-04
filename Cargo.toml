@@ -12,7 +12,6 @@ clap = { version = "4", features = ["derive", "env"] }
 jpeg-encoder = "0.6"
 zune-jpeg = "0.4"
 fontdue = "0.9"
-crossterm = "0.28"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -29,19 +28,14 @@ async-stream = "0.3"
 # so `wtransport`'s dependency tree stays out of the core iroh binaries.
 [workspace]
 members = ["viroh-wt"]
+# viroh-sender/receiver/relay live in viroh-wt (they carry the WebTransport stack);
+# viroh-fleet + the lib are here. Build all of them with a plain `cargo build`.
+default-members = [".", "viroh-wt"]
 resolver = "2"
 
 [lib]
 name = "viroh"
 path = "src/lib.rs"
-
-[[bin]]
-name = "viroh-sender"
-path = "src/bin/sender.rs"
-
-[[bin]]
-name = "viroh-receiver"
-path = "src/bin/receiver.rs"
 
 [[bin]]
 name = "viroh-fleet"

@@ -6,16 +6,16 @@ video agents and **watch any of them as real video in a browser**.
 
 | binary | role |
 | --- | --- |
-| `viroh-sender` | synthesizes a 640×480 timecode signal, encodes Motion-JPEG, streams it over iroh |
-| `viroh-receiver <node-id>` | dials a sender by its iroh node id, decodes, renders colored half-block ASCII |
+| `viroh-sender` | synthesizes a 640×480 timecode signal, encodes Motion-JPEG, and serves it over **iroh and/or direct WebTransport** (one encoder, two doors) |
+| `viroh-receiver` | dials a sender over **iroh** (`<node-id>`) or **WebTransport** (`--wt <url>`), decodes, renders colored half-block ASCII |
+| `viroh-relay` | bridges a NAT'd iroh sender to browsers over WebTransport |
 | `viroh-fleet` | web UI + JSON API to start/stop/monitor many sender agents on one host, plus a browser gateway (`/sources/<id>`) to watch any agent's real video |
-| `viroh-wt-sender` | Type A: a standalone WebTransport server — streams straight to a browser, no iroh in the path |
-| `viroh-relay` | Type B: bridges a NAT'd iroh sender to browsers over WebTransport |
-| `viroh-dual-sender` | one binary, two doors: native iroh **and/or** direct WebTransport, one shared encoder |
 
-The first three are the core `viroh` crate; the last three live in the `viroh-wt`
-crate ([browser playback over WebTransport](#watch-in-a-browser-over-webtransport-viroh-wt), below).
-Everything is pure Rust — no C codec libraries, no ffmpeg.
+`viroh-fleet` and the shared library are the core `viroh` crate; `viroh-sender`,
+`viroh-receiver`, and `viroh-relay` live in the `viroh-wt` crate (they carry the
+[WebTransport](#watch-in-a-browser-over-webtransport-viroh-wt) stack). A plain
+`cargo build --release` builds all four. Everything is pure Rust — no C codec
+libraries, no ffmpeg.
 
 ---
 
@@ -174,7 +174,7 @@ since the fleet has no process handle. Each `GET /api/agents` entry has a `manag
 flag (`true` for spawned agents, `false` for registered ones); external entries show
 `status: "registered"` and expire ~45 s after their last heartbeat. This makes the
 fleet an enumerable **catalog** — "what's live" — on top of the directory's
-resolve-by-id lookup. `viroh-dual-sender --register-url <fleet>` is a ready client.
+resolve-by-id lookup. `viroh-sender --register-url <fleet>` is a ready client.
 
 ### Launching a sender — three ways
 
@@ -216,7 +216,7 @@ viroh-sender --name "cli-test" --relay-url https://server.viroh.net
 The fleet has no handle on this process, so it has no managed stop/start — read the
 node id from its own stdout and stop it with Ctrl-C. It's still fully watchable: the
 browser gateway and `viroh-receiver` both just dial the node id. By default it
-**won't appear in the dashboard**, but it can **opt in**: `viroh-dual-sender` (or any
+**won't appear in the dashboard**, but it can **opt in**: `viroh-sender` (or any
 client that `POST`s `/api/register`) with `--register-url https://<fleet>:8443
 --register-token <token>` lists itself as a *registered* source the fleet can watch
 (see **Registered (external) senders** above). To keep it alive after logout, detach it:
@@ -280,26 +280,33 @@ sudo ./target/release/viroh-fleet \
 
 The `viroh-wt` crate adds browser playback with **no third-party service in the
 video path** — the pixels go device→browser (or device→*your* relay→browser) and
-nothing else sees them. Verified in Chrome 148. Two sender types cover the two networking
-cases (design + the peer-to-peer NAT-traversal story in
+nothing else sees them. Verified in Chrome 148. Two networking cases (design + the
+peer-to-peer NAT-traversal story in
 [`docs/browser-transport.md`](docs/browser-transport.md)):
 
-**Type A — publicly-reachable sender, direct to the browser.** The sender is its own
-WebTransport server. No relay, no gateway.
+**Direct — reachable sender, straight to the browser** (`viroh-sender --wt`). The
+sender runs its own WebTransport server; no relay, no gateway. Best on a **LAN**,
+where the browser reaches the sender directly — no NAT, so no relay, no directory,
+no hole-punch, and the video never leaves the network.
 
 ```sh
-# Real cert (browser validates normally, no hash needed):
-viroh-wt-sender --port 4433 --san server.viroh.net \
+# Self-signed, pinned by the browser (no CA, no DNS) — ideal on a LAN:
+viroh-sender --wt --san 192.168.1.50 --wt-port 4433
+#   ... prints certhash + a player URL to open in Chrome on the same network.
+
+# Real cert (browser validates normally, no hash):
+viroh-sender --wt --san server.viroh.net --wt-port 4433 \
   --cert /etc/letsencrypt/live/server.viroh.net/fullchain.pem \
   --key  /etc/letsencrypt/live/server.viroh.net/privkey.pem
 #   ... open:  https://server.viroh.net:8443/wt?url=https://server.viroh.net:4433
-
-# Or self-signed, pinned by the browser (no cert needed):
-viroh-wt-sender --port 4433 --san server.viroh.net
-#   ... prints certhash; open with &hash=<certhash> appended to the url above.
 ```
 
-**Type B — NAT'd sender (DHCP camera / IoT), via your own relay.** The sender just
+`--wt` *adds* the browser door; on its own `viroh-sender` serves iroh only. Add
+`--iroh` alongside `--wt` to serve both at once, and `--register-url` /
+`--register-token` to list the sender in a fleet. A terminal can watch the same
+WebTransport stream: `viroh-receiver --wt https://<host>:4433 [--hash <certhash>]`.
+
+**Bridge — NAT'd sender (DHCP camera / IoT), via your own relay** (`viroh-relay`). The sender just
 dials out over iroh; the relay reaches it **by node id**, holepunching a direct
 peer-to-peer path when it can (and falling back to relayed for symmetric NAT). The
 sender never needs its public IP, a forwarded port, or a cert — see the P2P section
@@ -320,25 +327,6 @@ viroh-relay --port 4433 --san public.viroh.net \
 Pass `--pkarr-relay` whenever your senders publish to a self-hosted directory
 (rather than n0) — otherwise the bridge resolves through n0 and can't find them.
 
-**Type C — dual-role sender (`viroh-dual-sender`).** One binary, one encoder, two
-doors: it serves native iroh receivers **and/or** browsers directly over
-WebTransport. With neither `--iroh` nor `--wt` it runs both. On a **LAN this is the
-best path** — a browser on the same network reaches the sender directly, so there's
-no NAT, hence no relay, no directory, no hole-punch, and the video never leaves the
-network:
-
-```sh
-# LAN: direct-to-browser, self-signed cert pinned by the browser (no CA, no DNS):
-viroh-dual-sender --wt --san 192.168.1.50 --wt-port 4433
-#   ... prints certhash + a player URL to open in Chrome on the same network.
-
-# Both doors + self-register with a fleet so it shows in the dashboard:
-viroh-dual-sender \
-  --relay-url   https://server.viroh.net \
-  --pkarr-relay https://directory.viroh.net/pkarr \
-  --register-url https://server.viroh.net:8443 --register-token <token>
-```
-
 **From the fleet UI:** run `viroh-fleet` with `--wt-relay-url https://<relay>:4433`
 and each agent gets a **`watch (wt)`** button next to its MJPEG `watch` button.
 
@@ -350,9 +338,9 @@ and each agent gets a **`watch (wt)`** button next to its MJPEG `watch` button.
 > frame and discards stale ones, so a slow/relayed link degrades gracefully rather
 > than lagging further behind.
 >
-> **Cert rotation (Type A self-signed):** browsers cap `serverCertificateHashes`
+> **Cert rotation (self-signed `--wt`):** browsers cap `serverCertificateHashes`
 > certs at ~14 days (there's no revocation for a pinned cert, so short validity is
-> the safety valve). `viroh-wt-sender` mints a fresh ECDSA cert **only at startup**
+> the safety valve). `viroh-sender --wt` mints a fresh ECDSA cert **only at startup**
 > (~13-day validity) — so a sender left running longer than that eventually serves an
 > **expired** cert and browsers reject it. Restart to rotate and re-publish the hash;
 > automatic in-process rotation is a TODO.
@@ -366,7 +354,7 @@ yours and n0 is never touched. Each needs a public host with a DNS name and TLS 
 **Relay** ([`iroh-relay`](https://crates.io/crates/iroh-relay) built with the `server`
 feature) — the data path and hole-punch coordinator. A live one runs on
 `server.viroh.net`; point any binary at it with `--relay-url https://server.viroh.net`
-(sender, receiver, fleet, `viroh-relay`, and `viroh-dual-sender` all accept it):
+(sender, receiver, fleet, and `viroh-relay` all accept it):
 
 ```sh
 cargo install iroh-relay --features server

@@ -272,11 +272,11 @@ Questions we'd love your take on:
 
 ```bash
 # Direct sender, self-signed, browser pins the hash (LAN / reachable host):
-viroh-wt-sender --san 192.168.1.50 --port 4433
+viroh-sender --wt --san 192.168.1.50 --wt-port 4433
 # -> prints certhash + a player URL; open the player URL in Chrome.
 
 # Direct sender with a real cert (no hash needed):
-viroh-wt-sender --san sender.example.com --cert fullchain.pem --key privkey.pem
+viroh-sender --wt --san sender.example.com --wt-port 4433 --cert fullchain.pem --key privkey.pem
 
 # Bridge (NAT'd sender, internet viewer), fully self-hosted discovery + relay:
 viroh-relay --port 4433 \

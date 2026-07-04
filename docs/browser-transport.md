@@ -80,7 +80,7 @@ which path (relayed or direct) carries them.
 Browser ──WebTransport / QUIC (direct, E2E)──▶ Sender (public IP)
 ```
 
-- `viroh-wt-sender` runs a **WebTransport server** (`web-transport-quinn`) on a UDP
+- `viroh-sender --wt` runs a **WebTransport server** (`web-transport-quinn`) on a UDP
   port and serves the viroh wire protocol (`StreamMeta` + `[u32 len][jpeg]` frames)
   over a WebTransport stream.
 - Cert options: a **real CA cert** (`--cert/--key`, browser validates normally) *or* a
@@ -168,7 +168,7 @@ the *dial-keys-not-IPs* property over a raw WT dial.
 ### Type A real cert / Type B relay — Let's Encrypt
 
 An ordinary DNS name + LE cert; browser validates normally, no hash, no 14-day
-rotation. This is how `viroh-relay` and a public-hostname `viroh-wt-sender` run. The
+rotation. This is how `viroh-relay` and a public-hostname `viroh-sender --wt` run. The
 iroh leg (device→relay) is separately E2E via iroh identity.
 
 ## NAT reality — why the two types
@@ -198,17 +198,19 @@ relay) is the answer and keeps the "no external service" property.
 
 ## Crate layout
 
-- **`viroh-wt` crate** (workspace member; keeps `web-transport-quinn`'s dep tree out of
-  the core iroh binaries):
-  - `viroh-wt-sender` — Type A WebTransport server. `--cert/--key` for a real cert, else
-    a rotating self-signed ECDSA cert whose hash it prints. Reuses `viroh::{write_meta,
-    write_frame, video}`.
+- **`viroh-wt` crate** (workspace member; holds the binaries that carry the
+  `web-transport-quinn` stack, so the core `viroh` lib + `viroh-fleet` stay lean):
+  - `viroh-sender` — native iroh by default; `--wt` adds a Type A WebTransport server
+    (`--cert/--key` for a real cert, else a rotating self-signed ECDSA cert whose hash it
+    prints). One encoder feeds both doors. Reuses `viroh::{write_meta, write_frame, video}`.
+  - `viroh-receiver` — dials iroh by node id, **or** `--wt <url>` connects like a browser
+    (opens a bidi stream, `--hash` to pin a self-signed cert) and renders to the terminal.
+    Reuses `viroh::{read_meta, read_frame, render, video}`.
   - `viroh-relay` — Type B: terminates browser WebTransport (LE cert), dials the sender
-    over iroh (`--relay-url` to match the senders' relay), logs the direct/relayed path,
-    pumps frames. Reuses `viroh::{read_meta, read_frame}`.
-  - `examples/probe.rs` — headless regression client. Connects like a browser (opens a
-    bidi stream), reads meta + frames, checks JPEG SOI. `--hash` for a self-signed
-    server; omit it to validate a real cert via system roots.
+    over iroh (`--relay-url`/`--pkarr-relay` to match the senders' relay + directory),
+    logs the direct/relayed path, pumps frames. Reuses `viroh::{read_meta, read_frame}`.
+  - `examples/probe.rs` — headless regression client: the same WebTransport client logic
+    as `viroh-receiver --wt`, but non-TUI so it runs in CI. Reads meta + frames, checks JPEG SOI.
 - **`src/wt_player.html`** — browser player: WebTransport + browser-opened bidi stream +
   drop-to-latest `ImageDecoder`/canvas + auto-reconnect. Served at **`/wt`** by both the
   fleet (`server.viroh.net:8443`) and the marketing site (`viroh.net/wt`). Reads
@@ -229,12 +231,12 @@ relay) is the answer and keeps the "no external service" property.
     `--relay-url https://server.viroh.net`.
   - A self-hosted iroh relay runs on `server.viroh.net`; senders and the WT relay all
     point at it so discovery/holepunch line up.
-- **Ports collide:** `viroh-relay` and a Type A `viroh-wt-sender` both default to UDP
+- **Ports collide:** `viroh-relay` and a Type A `viroh-sender --wt` both default to UDP
   4433 — run them on separate ports (or hosts) to have both at once.
 
 ## Verified (2026-07-03, Chrome 148)
 
-- Type A direct: browser → `viroh-wt-sender` (real LE cert), live MJPEG, no relay.
+- Type A direct: browser → `viroh-sender --wt` (real LE cert), live MJPEG, no relay.
 - Type B relay: browser → `viroh-relay` → iroh → sender, driven by the fleet button.
 - **NAT traversal**: AWS relay dialed a laptop behind a home NAT by node id; observed
   RELAYED→DIRECT holepunch to the home router's public mapping; video played.

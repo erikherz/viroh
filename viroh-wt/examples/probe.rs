@@ -1,4 +1,4 @@
-//! WebTransport probe — connects to a `viroh-wt-sender` (or `viroh-relay`) the way
+//! WebTransport probe — connects to a `viroh-sender --wt` (or `viroh-relay`) the way
 //! a browser does: it pins the server's self-signed cert by SHA-256 hash. It reads
 //! the StreamMeta handshake and a few frames and checks each is a real JPEG. This
 //! is a headless regression check for the WebTransport data path + framing.
@@ -18,7 +18,7 @@ use viroh::{read_frame, read_meta};
 struct Args {
     /// WebTransport URL, e.g. https://localhost:4433 (append /watch/<id> for a relay).
     url: String,
-    /// base64 SHA-256 of the server cert (printed by viroh-wt-sender as `certhash`),
+    /// base64 SHA-256 of the server cert (printed by `viroh-sender --wt` as `certhash`),
     /// for a self-signed sender/relay. Omit to validate a real CA cert via system roots.
     #[arg(long)]
     hash: Option<String>,
