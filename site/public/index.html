@@ -150,6 +150,7 @@
     <nav class="links">
       <a href="#how">How it works</a>
       <a href="#why">Why viroh</a>
+      <a href="#lan">Local-direct</a>
       <a href="#fleet">Fleet</a>
       <a class="btn primary" href="https://github.com/erikherz/viroh" target="_blank" rel="noopener">GitHub →</a>
     </nav>
@@ -227,11 +228,37 @@
         <div class="feat"><div class="ico">🖥️</div><h3>Watch in your terminal</h3>
           <p>A receiver renders the stream as colored Unicode half-blocks — a legible anti-aliased timecode, right in your shell.</p></div>
         <div class="feat"><div class="ico">🌐</div><h3>…or in a browser</h3>
-          <p>Real video in the browser — an MJPEG gateway into a plain <code>&lt;img&gt;</code>, or a direct <b>WebTransport</b> path for lower latency. No transcoding either way.</p></div>
+          <p>Real video in the browser — an MJPEG gateway into a plain <code>&lt;img&gt;</code>, or a direct <a href="/serverhash"><b>WebTransport</b></a> path for lower latency. No transcoding either way.</p></div>
         <div class="feat"><div class="ico">🛰️</div><h3>Host the whole network</h3>
           <p>Run your own iroh relay <em>and</em> discovery directory — point any binary at them with a flag each. Self-hostable end to end, with no dependency on anyone else's infrastructure.</p></div>
         <div class="feat"><div class="ico">🦀</div><h3>Pure Rust, no ffmpeg</h3>
           <p>Encode and decode with <code>jpeg-encoder</code> + <code>zune-jpeg</code>. No C codec libraries, no system dependencies.</p></div>
+      </div>
+    </div>
+  </section>
+
+  <section id="lan">
+    <div class="wrap">
+      <span class="kicker">Local-first</span>
+      <h2>Watch a device on your LAN. Nothing in the middle.</h2>
+      <p class="sub">A sender opens a direct <a href="/serverhash"><b>WebTransport</b></a> door and pins a
+        self-signed certificate by its hash — so a browser on the same network connects <em>straight to the
+        device</em>, with no certificate authority, no DNS, and no cloud in the video path. The fleet is just
+        a rendezvous board: it hands your browser the address and the hash, then gets out of the way.</p>
+      <div class="panel shot">
+        <div class="bar"><span class="dot r"></span><span class="dot y"></span><span class="dot g"></span>
+          &nbsp;a camera on your desk → your browser</div>
+        <div class="term"><span class="m"># on the device (LAN IP 10.0.0.133)</span>
+<span class="w">$ viroh-sender --wt --san 10.0.0.133 --register-url https://fleet</span>
+  [wt]   certhash: <span class="b">Y1QU5PTQVntMiQmD82MeP82L8spyzaJd84XNYY+Ae3M=</span>
+  reg    : registering with fleet (heartbeat 20s)
+
+<span class="m"># in the dashboard: one click → browser ↔ device, peer-to-peer.</span>
+<span class="p">▸ watch (wt-direct)</span></div>
+      </div>
+      <div class="cta" style="justify-content:flex-start; margin-top:24px;">
+        <a class="btn primary" href="/serverhash">How the cert pin works →</a>
+        <a class="btn ghost" href="https://github.com/erikherz/viroh" target="_blank" rel="noopener">View on GitHub</a>
       </div>
     </div>
   </section>

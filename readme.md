@@ -142,6 +142,24 @@ viroh-sender --name field \
   --register-url https://<fleet>:8443 --register-token $TOKEN
 ```
 
+**8 · One-click LAN-direct camera — the fleet as a rendezvous board.** A `--wt`
+sender registers its WebTransport url **and** cert hash with the fleet; the dashboard
+shows a **watch (wt-direct)** button. Click it and your browser connects **straight to
+the device** — the fleet handed you the address + hash and then got out of the way, so
+the video is browser ↔ sender, P2P, with nothing else in the path.
+
+```sh
+# on the machine with the camera (LAN IP 10.0.0.133):
+viroh-sender --wt --san 10.0.0.133 --wt-port 4433 --name mac-cam \
+  --register-url https://<fleet>:8443 --register-token $TOKEN
+```
+
+Open the dashboard from a browser **on the same network** → `mac-cam` shows a
+**watch (wt-direct) ▶** button → click → live video, no cloud in the pixel path. The
+sender re-registers every 20 s, so the ~13-day cert hash stays current automatically
+(restart the sender and the fresh hash flows on the next heartbeat). Add `--iroh
+--relay-url … --pkarr-relay …` too if you also want the off-LAN gateway/bridge buttons.
+
 ---
 
 ## How it works
@@ -258,19 +276,23 @@ processes on the host it runs on.
   | `POST /api/agents/{id}/start` | relaunch a stopped agent |
   | `DELETE /api/agents/{id}` | stop and forget the agent |
   | `GET /api/agents/{id}/logs` | full captured log buffer |
-  | `POST /api/register` | an *external* sender announces itself (`name`, `node_id`, `transports`, `tags`) |
+  | `POST /api/register` | an *external* sender announces itself: `name`, optional `node_id` (iroh), optional `wt` (`{url, hash}` for WebTransport-direct), `transports`, `tags` |
 
 Each managed agent is a child `viroh-sender`; the fleet captures its stdout/stderr,
 sniffs the node id, and kills it cleanly on stop/delete (and on fleet exit).
 
 **Registered (external) senders.** A sender running anywhere can `POST /api/register`
-to appear in the dashboard as an *unmanaged* source — watchable (the fleet resolves
-its node id through the directory and serves it to browsers) but not start/stop-able,
-since the fleet has no process handle. Each `GET /api/agents` entry has a `managed`
-flag (`true` for spawned agents, `false` for registered ones); external entries show
-`status: "registered"` and expire ~45 s after their last heartbeat. This makes the
-fleet an enumerable **catalog** — "what's live" — on top of the directory's
-resolve-by-id lookup. `viroh-sender --register-url <fleet>` is a ready client.
+to appear in the dashboard as an *unmanaged* source — watchable but not start/stop-able,
+since the fleet has no process handle. It's keyed by `node_id` when the sender runs the
+iroh door, else by its `wt` url (a WebTransport-only sender). Each `GET /api/agents`
+entry has a `managed` flag (`true` for spawned agents, `false` for registered ones);
+external entries show `status: "registered"`, carry `wt_url`/`wt_hash` when advertised,
+and expire ~45 s after their last heartbeat. The dashboard renders the right watch
+buttons per sender — the MJPEG gateway / WebTransport bridge for an iroh `node_id`, and
+a **watch (wt-direct)** button for a `wt` entry that opens the player straight at the
+device. This makes the fleet an enumerable **catalog** — "what's live" — and a
+**rendezvous board**: it hands a browser the address + hash, then stays out of the
+video path. `viroh-sender --register-url <fleet>` is a ready client.
 
 ### Launching a sender — three ways
 

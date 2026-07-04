@@ -89,6 +89,13 @@ Browser ──WebTransport / QUIC (direct, E2E)──▶ Sender (public IP)
 - Note this only reaches *addressable* senders (public IP / full-cone). A browser's
   `WebTransport` can only *dial a URL*; it has no ICE agent, so it can't holepunch. The
   NAT-traversal magic above lives on the **iroh** leg of Type B, not here.
+- **Fleet rendezvous.** `viroh-sender --wt --register-url <fleet>` posts its url + cert
+  hash to the fleet's `/api/register`; the dashboard renders a **watch (wt-direct)**
+  button that opens the player straight at the device. The fleet is only a
+  bulletin board — it hands the browser the address + hash and then stays out of the
+  video path. The heartbeat (20 s) re-registers, so the ≤14-day self-signed cert's hash
+  is always current. Best for a LAN: browser and device share the network, so the
+  "addressable sender" requirement is met and the pixels never leave the premises.
 
 ### Type B — NAT'd sender → customer's viroh-relay
 

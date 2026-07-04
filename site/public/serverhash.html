@@ -1,0 +1,212 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>WebTransport with serverCertificateHashes — viroh</title>
+<meta name="description" content="How a browser connects straight to a device over WebTransport with no certificate authority and no DNS — by pinning a self-signed certificate by its SHA-256 hash. The mechanism, the rules, and how viroh uses it for LAN-direct video." />
+<link rel="icon" href="favicon.svg" type="image/svg+xml" />
+<meta property="og:title" content="WebTransport with serverCertificateHashes" />
+<meta property="og:description" content="A browser talking straight to a device — no CA, no DNS. How the serverCertificateHashes cert pin works, and how viroh uses it." />
+<meta property="og:type" content="article" />
+<style>
+  :root {
+    --ink: #0f172a; --muted: #64748b; --line: #e2e8f0;
+    --bg: #ffffff; --bg2: #f8fafc; --card: #ffffff;
+    --blue: #60a5fa; --teal: #34d399; --violet: #a78bfa;
+    --grad: linear-gradient(135deg, #60a5fa 0%, #34d399 50%, #a78bfa 100%);
+    --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body { margin: 0; font-family: var(--sans); color: var(--ink); background: var(--bg);
+         line-height: 1.65; -webkit-font-smoothing: antialiased; }
+  a { color: #0ea5a0; text-decoration: none; } a:hover { text-decoration: underline; }
+  .wrap { max-width: 760px; margin: 0 auto; padding: 0 24px; }
+
+  header { position: sticky; top: 0; z-index: 50; background: rgba(255,255,255,0.85);
+           backdrop-filter: saturate(1.4) blur(10px); border-bottom: 1px solid var(--line); }
+  .nav { display: flex; align-items: center; gap: 22px; height: 62px; max-width: 1080px; margin: 0 auto; padding: 0 24px; }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 800; font-size: 18px; letter-spacing: -0.3px; color: var(--ink); }
+  .badge { width: 28px; height: 28px; display: block; }
+  .nav .links { margin-left: auto; display: flex; gap: 20px; align-items: center; }
+  .nav .links a { color: var(--muted); font-size: 14.5px; font-weight: 500; }
+  .nav .links a:hover { color: var(--ink); text-decoration: none; }
+
+  .hero { padding: 60px 0 26px; }
+  .eyebrow { display: inline-flex; align-items: center; gap: 8px; font-family: var(--mono);
+             font-size: 12.5px; color: var(--muted); border: 1px solid var(--line);
+             padding: 5px 12px; border-radius: 999px; background: var(--bg2); }
+  .eyebrow b { color: var(--teal); font-weight: 700; }
+  h1 { font-size: clamp(30px, 5vw, 44px); line-height: 1.1; letter-spacing: -1px; margin: 20px 0 0; font-weight: 850; }
+  .grad { background: var(--grad); -webkit-background-clip: text; background-clip: text; -webkit-text-fill-color: transparent; }
+  .lede { font-size: 19px; color: var(--muted); margin: 18px 0 0; }
+
+  article { padding: 8px 0 40px; }
+  article h2 { font-size: 25px; letter-spacing: -0.5px; margin: 46px 0 0; font-weight: 800; }
+  article h3 { font-size: 18px; margin: 30px 0 0; font-weight: 700; }
+  article p { margin: 14px 0 0; }
+  article ul { margin: 14px 0 0; padding-left: 22px; } article li { margin: 7px 0; }
+  article strong { font-weight: 700; }
+  code { font-family: var(--mono); font-size: 0.9em; background: var(--bg2); border: 1px solid var(--line);
+         border-radius: 6px; padding: 1px 6px; }
+  pre { background: #0d1117; color: #c9d1d9; padding: 18px; border-radius: 12px; overflow-x: auto;
+        font-family: var(--mono); font-size: 13px; line-height: 1.6; margin: 18px 0 0; }
+  pre code { background: none; border: 0; padding: 0; color: inherit; font-size: inherit; }
+  .k { color: #ff7b72; } .s { color: #a5d6ff; } .c { color: #6e7681; } .f { color: #d2a8ff; }
+  .callout { margin: 22px 0 0; border-left: 3px solid var(--teal); background: var(--bg2);
+             border-radius: 0 10px 10px 0; padding: 14px 18px; font-size: 15px; }
+  .callout b { color: var(--ink); }
+  .steps { margin: 20px 0 0; border: 1px solid var(--line); border-radius: 14px; overflow: hidden; }
+  .steps .s { display: flex; gap: 14px; padding: 16px 18px; border-top: 1px solid var(--line); }
+  .steps .s:first-child { border-top: 0; }
+  .steps .num { flex: none; width: 26px; height: 26px; border-radius: 7px; background: var(--ink); color: #fff;
+                font-family: var(--mono); font-size: 12px; font-weight: 700; display: grid; place-items: center; }
+  .steps .s div p { margin: 0; } .steps .s div .t { font-weight: 700; }
+  footer { border-top: 1px solid var(--line); padding: 34px 0; color: var(--muted); font-size: 14px; margin-top: 40px; }
+  .foot { display: flex; flex-wrap: wrap; gap: 16px; align-items: center; }
+  .foot .sep { margin-left: auto; }
+  @media (max-width: 720px) { .nav .links a { display: none; } }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="nav">
+    <a class="brand" href="/">
+      <svg class="badge" viewBox="0 0 64 64" aria-hidden="true">
+        <defs><linearGradient id="hg" x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0" stop-color="#60a5fa"/><stop offset="0.5" stop-color="#34d399"/><stop offset="1" stop-color="#a78bfa"/>
+        </linearGradient></defs>
+        <rect x="6" y="6" width="52" height="52" rx="14" fill="#0d1117" stroke="url(#hg)" stroke-width="3"/>
+        <text x="32" y="43" font-size="27" font-weight="800" text-anchor="middle" fill="url(#hg)">vI</text>
+      </svg>
+      viroh
+    </a>
+    <div class="links">
+      <a href="/#how">How it works</a>
+      <a href="/#lan">Local-direct</a>
+      <a href="https://github.com/erikherz/viroh" target="_blank" rel="noopener">GitHub →</a>
+    </div>
+  </div>
+</header>
+
+<main class="wrap">
+  <section class="hero">
+    <span class="eyebrow">Deep dive · <b>WebTransport</b></span>
+    <h1>A browser talking straight to a device — <span class="grad">no CA, no DNS.</span></h1>
+    <p class="lede">How <code>serverCertificateHashes</code> lets a web page open a secure WebTransport
+      connection directly to a device that has no certificate authority and no public hostname — by
+      trusting a certificate by its fingerprint instead of by a chain of authorities.</p>
+  </section>
+
+  <article>
+    <h2>The problem</h2>
+    <p>A browser can't open a raw socket. To talk to something directly it has essentially one modern
+      tool: <strong>WebTransport</strong> — QUIC (HTTP/3) exposed to JavaScript. But WebTransport is
+      still TLS, and TLS normally means the server presents a certificate signed by a <strong>certificate
+      authority</strong> for a <strong>public hostname</strong>.</p>
+    <p>A camera on your desk has neither. No public DNS name, no Let's Encrypt cert — just an IP on your
+      LAN. Under the normal rules, a browser refuses to connect. So how do you let a page talk directly
+      to a device you physically own?</p>
+
+    <h2>The mechanism: pin the certificate by its hash</h2>
+    <p>WebTransport has an escape hatch built for exactly this. When you construct the connection you can
+      pass <code>serverCertificateHashes</code> — the SHA-256 of the certificate you <em>expect</em>. The
+      browser then <strong>skips the certificate-authority check entirely</strong> and instead accepts the
+      connection only if the server's certificate hashes to the value you pinned.</p>
+    <pre><code><span class="k">const</span> wt = <span class="k">new</span> <span class="f">WebTransport</span>(<span class="s">"https://10.0.0.133:4433/"</span>, {
+  serverCertificateHashes: [{
+    algorithm: <span class="s">"sha-256"</span>,
+    value: <span class="c">/* 32-byte SHA-256 of the device's self-signed cert */</span>,
+  }],
+});</code></pre>
+    <p>Trust is transferred <strong>out of band</strong>: someone hands the browser the hash — a URL query
+      param, a QR code, a config push. It's the WebTransport equivalent of an SSH known-host or a
+      certificate pin. No authority in the middle vouches for anything; you pinned the exact certificate,
+      so the identity <em>is</em> the fingerprint.</p>
+
+    <h2>The rules the browser enforces</h2>
+    <p>A hash-pinned certificate can't be revoked, so the spec caps its blast radius with three
+      constraints — all of which the device's self-signed cert must satisfy:</p>
+    <ul>
+      <li><strong>ECDSA (P-256) key.</strong> RSA is rejected.</li>
+      <li><strong>Validity ≤ 14 days.</strong> A longer-lived cert is refused outright — short life is the
+        stand-in for revocation.</li>
+      <li><strong>Secure context.</strong> The page issuing the call must itself be served over HTTPS (or
+        be <code>localhost</code>).</li>
+    </ul>
+    <div class="callout"><b>Trust, not reachability.</b> The hash solves <em>"is this the right server?"</em>
+      without a CA. It does <strong>nothing</strong> about NAT. A browser's WebTransport can only dial a URL
+      — it has no hole-punching — so the device still has to be <em>reachable</em>: same LAN, a public IP, or
+      a forwarded port. On a LAN that's free; behind NAT you bridge instead (more below).</div>
+
+    <h2>How viroh uses it</h2>
+    <p>Run a sender with the WebTransport door open and it mints a fresh self-signed identity on startup and
+      prints its hash:</p>
+    <pre><code><span class="c"># a camera on the LAN at 10.0.0.133</span>
+viroh-sender --wt --san 10.0.0.133 --wt-port 4433
+
+  [wt]   certhash: Y1QU5PTQVntMiQmD82MeP82L8spyzaJd84XNYY+Ae3M=
+  [wt]   player  : https://viroh.net/wt?url=https://10.0.0.133:4433&hash=Y1QU...</code></pre>
+    <p>Open that player URL in Chrome on the same network and the page connects <strong>straight to the
+      device</strong>, pins the hash, and plays live video. No relay, no gateway, no cloud — the pixels go
+      device → browser and nothing else sees them.</p>
+
+    <h2 id="lan">The nice part: one-click, and the fleet is just a bulletin board</h2>
+    <p>Typing hashes by hand doesn't scale. So a viroh sender can <strong>register itself</strong> with a
+      fleet dashboard, publishing its URL <em>and</em> its current cert hash. The dashboard then shows a
+      <strong>watch (wt-direct)</strong> button:</p>
+    <div class="steps">
+      <div class="s"><div class="num">1</div><div><p class="t">The device announces itself</p>
+        <p>The sender POSTs <code>{ url, hash }</code> to the fleet every 20 seconds.</p></div></div>
+      <div class="s"><div class="num">2</div><div><p class="t">You click "watch (wt-direct)"</p>
+        <p>The fleet hands your browser the address + hash — and then gets out of the way.</p></div></div>
+      <div class="s"><div class="num">3</div><div><p class="t">Browser ↔ device, peer-to-peer</p>
+        <p>The video connection is direct. The fleet, relay, and directory never touch the pixels.</p></div></div>
+    </div>
+    <p>Two things fall out of this for free. Because the cert is only valid ~14 days but the sender
+      re-registers every 20 seconds, <strong>rotation is automatic</strong> — restart the sender, it
+      re-mints, and the fresh hash flows on the next heartbeat. And because the browser and the device share
+      the network, the <em>video never leaves the premises</em>. The fleet is a <strong>rendezvous board</strong>,
+      not a middleman.</p>
+
+    <h2>When the device is behind NAT</h2>
+    <p>WebTransport can't hole-punch, so direct only works when the browser can reach the device. For a
+      camera behind NAT with a viewer on the open internet, viroh puts an <strong>iroh</strong> node on the
+      device (which <em>can</em> traverse NAT — reachable by public key, no port forwarding) and a small
+      public <strong>bridge</strong> that terminates the browser's WebTransport and relays over iroh. Same
+      pixels, one hop added only where the network forces it.</p>
+
+    <h2>For the curious: two silent gotchas</h2>
+    <p>Getting live media through WebTransport surfaced two failures that both showed up as the same opaque
+      Chrome error and had nothing to do with the certificate:</p>
+    <ul>
+      <li><strong>The QUIC idle timeout must be raised</strong> (30 s, with keep-alive) or the handshake dies
+        mid-negotiation.</li>
+      <li><strong>The data stream must be browser-initiated</strong> — a server-initiated stream trips
+        Chrome's buffered-streams limit.</li>
+    </ul>
+    <p>Both are written up in full in the
+      <a href="https://github.com/erikherz/viroh/blob/main/docs/WebTransport-with-serverCertificateHashes.md" target="_blank" rel="noopener">technical note on GitHub</a>.</p>
+
+    <h2>Try it</h2>
+    <p>viroh is open source and pure Rust. Point a sender at your LAN, open the player, and watch a device
+      talk straight to your browser: <a href="https://github.com/erikherz/viroh" target="_blank" rel="noopener">github.com/erikherz/viroh</a>.</p>
+  </article>
+</main>
+
+<footer>
+  <div class="wrap foot">
+    <a class="brand" href="/" style="font-size:16px;">viroh</a>
+    <span>— peer-to-peer video over iroh</span>
+    <span class="sep"></span>
+    <a href="https://github.com/erikherz/viroh" target="_blank" rel="noopener">GitHub</a>
+    <a href="https://www.iroh.computer" target="_blank" rel="noopener">iroh</a>
+    <a href="mailto:erik@vivoh.com">erik@vivoh.com</a>
+  </div>
+</footer>
+
+</body>
+</html>
