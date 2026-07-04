@@ -151,8 +151,7 @@
       <a href="#how">How it works</a>
       <a href="#why">Why viroh</a>
       <a href="#fleet">Fleet</a>
-      <a href="https://github.com/erikherz/viroh" target="_blank" rel="noopener">GitHub</a>
-      <a class="btn primary" href="https://server.viroh.net:8443/" target="_blank" rel="noopener">Watch a live demo →</a>
+      <a class="btn primary" href="https://github.com/erikherz/viroh" target="_blank" rel="noopener">GitHub →</a>
     </nav>
   </div>
 </header>
@@ -166,8 +165,8 @@
         terminal ASCII or as real video in your browser. End-to-end encrypted, NAT-traversing,
         with a relay you can host yourself. Pure Rust, no ffmpeg.</p>
       <div class="cta">
-        <a class="btn primary" href="https://server.viroh.net:8443/" target="_blank" rel="noopener">Watch a live demo →</a>
-        <a class="btn ghost" href="#how">See how it works</a>
+        <a class="btn primary" href="#how">See how it works</a>
+        <a class="btn ghost" href="https://github.com/erikherz/viroh" target="_blank" rel="noopener">View on GitHub</a>
       </div>
       <div class="metrics">
         <div class="metric">640×480 <span>@ 30fps</span></div>
@@ -224,13 +223,13 @@
         <div class="feat"><div class="ico">🔑</div><h3>Dial by public key</h3>
           <p>The node id is the address. TLS is authenticated by the key itself — no certificate authority, no DNS to trust.</p></div>
         <div class="feat"><div class="ico">🕳️</div><h3>NAT traversal built in</h3>
-          <p>Relay-assisted bootstrap, then a silent migration to a direct UDP path. Works behind NATs from the first packet.</p></div>
+          <p>Relay-assisted bootstrap, then a silent upgrade to a direct peer-to-peer path when the network allows. Reachable behind NAT by node id alone — no port forwarding.</p></div>
         <div class="feat"><div class="ico">🖥️</div><h3>Watch in your terminal</h3>
           <p>A receiver renders the stream as colored Unicode half-blocks — a legible anti-aliased timecode, right in your shell.</p></div>
         <div class="feat"><div class="ico">🌐</div><h3>…or in a browser</h3>
           <p>The gateway bridges the Motion-JPEG stream to <code>multipart/x-mixed-replace</code> — real video in a plain <code>&lt;img&gt;</code>, no transcoding.</p></div>
         <div class="feat"><div class="ico">🛰️</div><h3>Host your own relay</h3>
-          <p>Run your own iroh relay and DNS directory for a fully independent network — zero dependency on anyone else's infrastructure.</p></div>
+          <p>Run your own iroh relay for an independent data path — point any binary at it with one flag. Self-hosting the discovery directory too is on the roadmap.</p></div>
         <div class="feat"><div class="ico">🦀</div><h3>Pure Rust, no ffmpeg</h3>
           <p>Encode and decode with <code>jpeg-encoder</code> + <code>zune-jpeg</code>. No C codec libraries, no system dependencies.</p></div>
       </div>
@@ -246,12 +245,11 @@
         an independent encrypted connection.</p>
       <div class="panel shot">
         <div class="bar"><span class="dot r"></span><span class="dot y"></span><span class="dot g"></span>
-          &nbsp;server.viroh.net:8443 — viroh fleet</div>
+          &nbsp;your-host:8443 — viroh fleet</div>
         <img src="fleet.png" alt="viroh fleet dashboard: a running agent with its node id, watch link, color selector, and live log tail" />
       </div>
       <div class="cta" style="justify-content:flex-start; margin-top:24px;">
-        <a class="btn primary" href="https://server.viroh.net:8443/" target="_blank" rel="noopener">Open the dashboard →</a>
-        <a class="btn ghost" href="https://github.com/erikherz/viroh" target="_blank" rel="noopener">Read the docs</a>
+        <a class="btn primary" href="https://github.com/erikherz/viroh" target="_blank" rel="noopener">Read the docs →</a>
       </div>
     </div>
   </section>
