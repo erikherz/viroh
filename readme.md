@@ -88,8 +88,8 @@ cargo run --release --example preview -- 100 32 3   # cols rows frames
 
 ## How it connects to the iroh network
 
-This is the interesting part: a receiver dials a sender knowing **only its node
-id** — no IP address, no port, even across NATs.
+A receiver dials a sender knowing **only its node id** — no IP address, no port,
+even across NATs.
 
 **Identity = a public key.** Every endpoint generates an Ed25519 keypair on
 startup. The public key *is* the address you dial — iroh calls it the
@@ -113,17 +113,18 @@ agree on the protocol.
 **Establishing the path — relay then hole-punch.** Each endpoint keeps a
 connection to its nearest **relay** server. A new connection is first made
 *through* the relay (which forwards encrypted packets by EndpointId and can't read
-them), so it works even behind NATs immediately. In parallel, the two peers try to
+them), so it works behind NATs. In parallel, the two peers try to
 **hole-punch** a direct UDP path; if that succeeds the QUIC connection silently
 migrates off the relay and runs peer-to-peer. If it can't, traffic keeps flowing
 over the relay as a fallback. Either way it's the same encrypted QUIC stream to
 your code.
 
-So the relay and the DNS directory are the two pieces of shared infrastructure.
-By default they're number 0's; below, you run your own — and a **live one is
-already running at `https://server.viroh.net`**. Point any binary at it with
-`--relay-url https://server.viroh.net` (sender, receiver, and fleet all accept it)
-to route through your own relay instead of n0's.
+So the relay and the directory are the two pieces of shared infrastructure, and by
+default they're both number 0's. You can already run **your own relay** — a live one
+is at `https://server.viroh.net`; point any binary at it with `--relay-url
+https://server.viroh.net` (sender, receiver, and fleet all accept it). The
+**directory** (pkarr/DNS discovery) still resolves through n0's `dns.iroh.link` — a
+client-side flag to select your own is on the roadmap (see below).
 
 ---
 
@@ -295,8 +296,11 @@ and each agent gets a **`watch (wt)`** button next to its MJPEG `watch` button.
 > than lagging further behind.
 >
 > **Cert rotation (Type A self-signed):** browsers cap `serverCertificateHashes`
-> certs at ~14 days, so `viroh-wt-sender` mints a fresh ECDSA cert each start;
-> restart to rotate and re-publish the hash.
+> certs at ~14 days (there's no revocation for a pinned cert, so short validity is
+> the safety valve). `viroh-wt-sender` mints a fresh ECDSA cert **only at startup**
+> (~13-day validity) — so a sender left running longer than that eventually serves an
+> **expired** cert and browsers reject it. Restart to rotate and re-publish the hash;
+> automatic in-process rotation is a TODO.
 
 ## Self-hosting your own iroh directory + relay
 
