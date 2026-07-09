@@ -1,0 +1,240 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>viroh · MJSF player</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body { background: #000; color: #c9d1d9; display: flex; flex-direction: column;
+         font: 13px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; }
+  header { padding: 8px 14px; border-bottom: 1px solid #21262d; display: flex;
+           gap: 12px; align-items: center; background: #0d1117; }
+  h1 { font-size: 14px; margin: 0; color: #58ff8c; letter-spacing: 1px; }
+  .meta { color: #6e7681; word-break: break-all; }
+  select { background: #0d1117; color: #c9d1d9; border: 1px solid #30363d;
+           border-radius: 6px; padding: 3px 6px; font: inherit; }
+  select:disabled { opacity: .5; }
+  main { flex: 1; display: flex; align-items: center; justify-content: center;
+         padding: 12px; overflow: hidden; }
+  canvas { max-width: 100%; max-height: 100%; image-rendering: pixelated;
+           border: 1px solid #21262d; border-radius: 6px; background: #000; }
+  #status { color: #8b949e; }
+  #status.err { color: #f85149; }
+  #status.live { color: #58ff8c; }
+  #log { margin: 0; padding: 8px 14px; max-height: 40vh; overflow: auto;
+         border-top: 1px solid #21262d; background: #0b0f14; color: #9aa4ad;
+         white-space: pre-wrap; word-break: break-all; font-size: 12px; }
+  #log .e { color: #f85149; }
+  #log .k { color: #58ff8c; }
+  #log .w { color: #d29922; }
+</style>
+</head>
+<body>
+<header>
+  <h1>◧ viroh · mjsf</h1>
+  <label>track <select id="q" disabled><option>…</option></select></label>
+  <span class="meta" id="meta"></span>
+  <span style="flex:1"></span>
+  <span id="status">connecting…</span>
+</header>
+<main>
+  <canvas id="v" width="640" height="480"></canvas>
+</main>
+<pre id="log"></pre>
+
+<!-- @moq/lite (moq-lite-04 transport) loaded straight from esm.sh — no build
+     step, matching wt_player.html's standalone style. For production this would
+     be vendored/bundled rather than fetched at runtime. -->
+<script type="importmap">
+{ "imports": { "@moq/lite": "https://esm.sh/@moq/lite@0.2.0" } }
+</script>
+<script type="module">
+import * as Moq from "@moq/lite";
+
+// ── MJSF wire codec (mirror of src/mjsf.rs) ─────────────────────────────────
+const MJSF_HEADER_LEN = 12;
+const FLAG_MOTION = 0x0002;
+function parseMjsf(bytes) {
+  if (bytes.byteLength < MJSF_HEADER_LEN) throw new Error("MJSF object too short");
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const flags = dv.getUint16(2, false);
+  return {
+    frameType: dv.getUint8(0),
+    jpegQ: dv.getUint8(1),
+    flags,
+    motion: (flags & FLAG_MOTION) !== 0,
+    ptsMs: Number(dv.getBigUint64(4, false)),
+    payload: bytes.subarray(MJSF_HEADER_LEN),   // the JFIF image
+  };
+}
+
+// ── page plumbing ───────────────────────────────────────────────────────────
+const qs = new URLSearchParams(location.search);
+const relayUrl = qs.get("url") || "http://localhost:4443/anon";
+const broadcastName = qs.get("broadcast") || "viroh";
+
+const statusEl = document.getElementById("status");
+const metaEl = document.getElementById("meta");
+const sel = document.getElementById("q");
+const canvas = document.getElementById("v");
+const ctx = canvas.getContext("2d");
+const logEl = document.getElementById("log");
+
+const t0 = performance.now();
+const ms = () => "+" + Math.round(performance.now() - t0) + "ms";
+function log(msg, cls) {
+  const line = "[mjsf " + ms() + "] " + msg;
+  console.log(line);
+  const span = document.createElement("span");
+  if (cls) span.className = cls;
+  span.textContent = line + "\n";
+  logEl.appendChild(span);
+  logEl.scrollTop = logEl.scrollHeight;
+}
+const setStatus = (t, cls) => { statusEl.textContent = t; statusEl.className = cls || ""; };
+
+// ── freshest-frame renderer (draw newest JPEG, drop any backlog) ────────────
+let latest = null, streaming = true, drawn = 0;
+async function drawJpeg(bytes) {
+  try {
+    const dec = new ImageDecoder({ data: bytes, type: "image/jpeg" });
+    const { image } = await dec.decode();
+    if (canvas.width !== image.displayWidth || canvas.height !== image.displayHeight) {
+      canvas.width = image.displayWidth;
+      canvas.height = image.displayHeight;
+    }
+    ctx.drawImage(image, 0, 0);
+    image.close();
+    dec.close();
+    drawn++;
+  } catch (e) {
+    log("frame decode error: " + (e && e.message), "e");
+  }
+}
+async function renderLoop() {
+  while (streaming) {
+    if (latest) { const b = latest; latest = null; await drawJpeg(b); }
+    else await new Promise((r) => setTimeout(r, 5));
+  }
+}
+
+// ── subscription (one track at a time; switching re-subscribes) ─────────────
+let broadcast = null, current = null, gen = 0;
+let received = 0, lastGroup = null, dropped = 0, lastPts = null;
+
+async function subscribe(trackName) {
+  const myGen = ++gen;
+  if (current) { try { current.close(); } catch (_) {} current = null; }
+  lastGroup = null; lastPts = null;
+  const track = broadcast.subscribe(trackName, 0);
+  current = track;
+  metaEl.textContent = `${broadcastName} · ${trackName}`;
+  setStatus("live · " + trackName, "live");
+  log("subscribed track '" + trackName + "'", "k");
+
+  (async () => {
+    for (;;) {
+      let seq;
+      try { seq = await track.readFrameSequence(); }
+      catch (e) { if (myGen === gen) log("read error: " + (e && e.message), "e"); return; }
+      if (myGen !== gen) { try { track.close(); } catch (_) {} return; }
+      if (!seq) { log("track ended", "w"); return; }
+
+      const { group, data } = seq;
+      if (lastGroup !== null && group > lastGroup + 1) {
+        const gap = group - lastGroup - 1;
+        dropped += gap;
+        log(`gap: ${gap} group(s) dropped before ${group} (total ${dropped})`, "w");
+      }
+      lastGroup = group;
+
+      let m;
+      try { m = parseMjsf(data); } catch (e) { log("bad object: " + e.message, "e"); continue; }
+      latest = m.payload;
+      received++;
+
+      if (received % 15 === 0 || m.motion) {
+        const dt = lastPts != null ? m.ptsMs - lastPts : 0;
+        const fps = dt > 0 ? (1000 / dt).toFixed(1) : "?";
+        setStatus(`live · ${trackName} · grp ${group} · ~${fps}fps${m.motion ? " · motion" : ""}`, "live");
+      }
+      lastPts = m.ptsMs;
+    }
+  })();
+}
+
+function buildPicker(catalog) {
+  sel.innerHTML = "";
+  const tracks = (catalog.tracks || []).filter((t) => t.packaging === "mjpeg");
+  // Prefer a switching set's default if the catalog declares one.
+  const set = (catalog.switchingSets || [])[0];
+  const preferred = set ? set.default : (tracks[0] && tracks[0].name);
+  for (const t of tracks) {
+    const o = document.createElement("option");
+    o.value = t.name;
+    o.textContent = `${t.name} · ${t.width}×${t.height}${t.variable ? " · vfr" : ""} · ${t.groupPolicy}`;
+    if (t.name === preferred) o.selected = true;
+    sel.appendChild(o);
+  }
+  sel.disabled = tracks.length <= 1;
+  sel.onchange = () => subscribe(sel.value).catch((e) => log("switch error: " + e.message, "e"));
+  return preferred;
+}
+
+async function run() {
+  log("player loading @moq/lite …", "k");
+  log("relay = " + relayUrl + "   broadcast = " + broadcastName);
+  log("WebTransport: " + (typeof WebTransport !== "undefined") +
+      "   ImageDecoder: " + (typeof ImageDecoder !== "undefined"));
+  if (typeof ImageDecoder === "undefined") { setStatus("no ImageDecoder (use Chrome)", "err"); return; }
+
+  let conn;
+  try {
+    conn = await Moq.Connection.connect(new URL(relayUrl));
+    log("connected (moq-lite)", "k");
+  } catch (e) {
+    log("connect failed: " + (e && e.message), "e");
+    setStatus("connect failed (see log)", "err");
+    setTimeout(run, 4000);
+    return;
+  }
+  setStatus("connected — reading catalog…");
+  broadcast = conn.consume(Moq.Path.from(broadcastName));
+
+  let catalog;
+  try {
+    const catTrack = broadcast.subscribe("catalog.json", 0);
+    catalog = await catTrack.readJson();
+    try { catTrack.close(); } catch (_) {}
+    if (!catalog) throw new Error("empty catalog");
+  } catch (e) {
+    log("catalog error: " + (e && e.message), "e");
+    setStatus("no catalog", "err");
+    setTimeout(run, 4000);
+    return;
+  }
+  const names = (catalog.tracks || []).map((t) => t.name).join(", ");
+  log("catalog: sf=" + catalog.streamingFormat + " tracks=[" + names + "]", "k");
+
+  const initial = buildPicker(catalog);
+  streaming = true;
+  renderLoop();
+  await subscribe(initial);
+
+  // If the session drops, restart from scratch.
+  if (conn.closed) {
+    conn.closed.finally?.(() => {
+      streaming = false;
+      setStatus("session ended — reconnecting…", "err");
+      setTimeout(run, 4000);
+    });
+  }
+}
+
+run();
+</script>
+</body>
+</html>
