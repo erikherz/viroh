@@ -1,37 +1,46 @@
-//! `viroh-sender` — one sender, up to **two doors**, one encoder:
+//! `viroh-sender` — one sender, up to **two doors**, one demand-driven encoder pool:
 //!
-//!  * **native iroh** (QUIC + `viroh/mjpeg/1` ALPN) — for `viroh-receiver`, the
-//!    WebTransport bridge, and remote viewers (NAT-traversed via a relay/directory).
+//!  * **native iroh** (QUIC + `viroh/mjpeg/2` ALPN) — for `viroh-receiver`, the
+//!    fleet/relay bridge, and remote viewers (NAT-traversed via a relay/directory).
 //!  * **direct WebTransport** (HTTP/3) — for a browser that can already *reach* the
 //!    sender (same LAN, a public port), trusting it via a self-signed cert hash.
 //!
+//! Both doors speak the **same demand-driven protocol** (ALPN `/2`): a client opens
+//! a bidi stream and sends `Hello` (→ catalog) or `Subscribe{track}` (→ that
+//! rendition's frames). A rendition is encoded only while ≥1 client is subscribed
+//! to it. The source never opens streams to the client (so WebTransport's
+//! server-initiated-stream limit is never hit) — clients open every stream.
+//!
 //! By default it serves **native iroh only** (the fleet / peer-to-peer case). Add
 //! `--wt` to also serve browsers directly, or `--wt` alone for WebTransport only.
-//! On a LAN the WebTransport door is the best path: no NAT, so no relay, no
-//! directory, no hole-punch — the video never leaves the network.
 //!
 //! Optional `--register-url` self-registers the sender with a fleet so it shows up
 //! in the dashboard alongside fleet-managed agents.
 
+use std::collections::HashMap;
 use std::net::{Ipv6Addr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use clap::Parser;
 use iroh::address_lookup::{PkarrPublisher, PkarrResolver};
 use iroh::{endpoint::presets, endpoint::Connection, Endpoint, RelayMap, RelayMode};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::broadcast;
 use tokio::time::sleep;
 use url::Url;
 use web_transport_quinn::Session;
 
-use viroh::{video, video::TimecodeSource, StreamMeta, ALPN, FPS, HEIGHT, WIDTH};
+use viroh::{
+    read_json, video, video::TimecodeSource, write_frame, write_json, write_meta, ClientControl,
+    SourceCatalog, SourceControl, StreamDesc, StreamMeta, ALPN, FPS, HEIGHT, WIDTH,
+};
 
 #[derive(Parser, Debug, Clone)]
-#[command(about = "viroh sender: native iroh and/or direct WebTransport, one encoder")]
+#[command(about = "viroh sender: demand-driven multi-track over native iroh and/or WebTransport")]
 struct Args {
-    /// Agent name, sent to every viewer in the stream metadata.
+    /// Agent name, sent to every viewer in the stream metadata and catalog.
     #[arg(long, default_value = "viroh")]
     name: String,
 
@@ -70,7 +79,6 @@ struct Args {
 
     // ----- fleet self-registration (optional; requires the iroh door) -----
     /// Fleet base URL to self-register with, e.g. https://server.viroh.net:8443.
-    /// The fleet lists this sender as an (unmanaged) source it can serve to browsers.
     #[arg(long)]
     register_url: Option<String>,
     /// Bearer token for the fleet's /api/register endpoint.
@@ -84,19 +92,37 @@ struct Args {
     /// JPEG quality (1-100).
     #[arg(long, default_value_t = 90)]
     quality: u8,
-    /// Frame width in pixels.
+    /// Frame width of the top ("hi") rendition; mid/lo are derived from it.
     #[arg(long, default_value_t = WIDTH)]
     width: usize,
-    /// Frame height in pixels.
+    /// Frame height of the top ("hi") rendition; mid/lo are derived from it.
     #[arg(long, default_value_t = HEIGHT)]
     height: usize,
 }
 
-/// Frame-generation parameters (the `Copy` subset of [`Args`]).
-#[derive(Clone, Copy)]
-struct FrameCfg {
-    fps: u32,
-    quality: u8,
+/// One rendition the source can produce: id, label, background tint, and the
+/// fraction of the base resolution it renders at.
+struct RenditionSpec {
+    id: &'static str,
+    label: &'static str,
+    bg: [u8; 3],
+    num: usize,
+    den: usize,
+}
+
+/// The colour stand-in for real multi-resolution encoding: three renditions that
+/// differ in size *and* colour so a viewer can see which track it received.
+const RENDITIONS: &[RenditionSpec] = &[
+    RenditionSpec { id: "hi", label: "high", bg: [40, 170, 90], num: 1, den: 1 },
+    RenditionSpec { id: "mid", label: "medium", bg: [210, 150, 40], num: 2, den: 3 },
+    RenditionSpec { id: "lo", label: "low", bg: [200, 70, 70], num: 1, den: 2 },
+];
+
+/// Resolved per-source rendition parameters (concrete pixel dimensions).
+#[derive(Clone)]
+struct Rend {
+    id: String,
+    bg: [u8; 3],
     width: usize,
     height: usize,
 }
@@ -119,30 +145,58 @@ async fn main() -> Result<()> {
         do_iroh = true;
     }
 
-    let cfg = FrameCfg {
-        fps: args.fps,
-        quality: args.quality,
-        width: args.width,
-        height: args.height,
+    // Build the concrete renditions (even dimensions keep JPEG chroma happy) and
+    // the catalog advertised to every client, then the shared demand-driven pool.
+    let renditions: Vec<Rend> = RENDITIONS
+        .iter()
+        .map(|r| Rend {
+            id: r.id.to_string(),
+            bg: r.bg,
+            width: (args.width * r.num / r.den) & !1,
+            height: (args.height * r.num / r.den) & !1,
+        })
+        .collect();
+    let catalog = SourceCatalog {
+        source: args.name.clone(),
+        streams: RENDITIONS
+            .iter()
+            .zip(&renditions)
+            .map(|(r, rd)| StreamDesc {
+                id: r.id.to_string(),
+                kind: "video".to_string(),
+                codec: "mjpeg".to_string(),
+                width: rd.width,
+                height: rd.height,
+                fps: args.fps,
+                default: r.id == "hi",
+                label: r.label.to_string(),
+            })
+            .collect(),
     };
-    let meta = Arc::new(StreamMeta {
+    let pool = Arc::new(Pool {
+        quality: args.quality,
+        fps: args.fps,
         name: args.name.clone(),
         started_at: chrono::Utc::now().to_rfc3339(),
-        kind: "video only".to_string(),
-        width: args.width,
-        height: args.height,
-        fps: args.fps,
+        renditions: renditions.into_iter().map(|r| (r.id.clone(), r)).collect(),
+        catalog: catalog.clone(),
+        live: Mutex::new(HashMap::new()),
+        start: Instant::now(),
     });
 
     println!("viroh sender ready.");
     println!("  name   : {}", args.name);
     println!(
-        "  source : {}x{} @ {}fps jpeg q{}",
-        args.width, args.height, args.fps, args.quality
+        "  tracks : {}",
+        catalog
+            .streams
+            .iter()
+            .map(|s| format!("{}({}x{})", s.id, s.width, s.height))
+            .collect::<Vec<_>>()
+            .join("  ")
     );
 
     let mut handles = Vec::new();
-    // Collected across the two doors, then handed to the fleet registration below.
     let mut node_id_opt: Option<String> = None;
     let mut wt_url: Option<String> = None;
     let mut wt_hash: Option<String> = None;
@@ -181,19 +235,17 @@ async fn main() -> Result<()> {
         println!("  receiver: viroh-receiver {node_id}");
         node_id_opt = Some(node_id);
 
-        let meta = meta.clone();
+        let pool = pool.clone();
         handles.push(tokio::spawn(async move {
             while let Some(incoming) = ep.accept().await {
-                let meta = meta.clone();
+                let pool = pool.clone();
                 tokio::spawn(async move {
                     match incoming.await {
                         Ok(conn) => {
                             let peer = conn.remote_id();
-                            println!("+ [iroh] receiver connected: {peer}");
-                            match iroh_serve(conn, cfg, meta).await {
-                                Ok(()) => println!("- [iroh] receiver {peer} disconnected"),
-                                Err(e) => println!("- [iroh] receiver {peer} ended: {e}"),
-                            }
+                            println!("+ [iroh] viewer connected: {peer}");
+                            iroh_serve(conn, pool).await;
+                            println!("- [iroh] viewer {peer} disconnected");
                         }
                         Err(e) => eprintln!("[iroh] incoming failed: {e}"),
                     }
@@ -204,7 +256,6 @@ async fn main() -> Result<()> {
 
     // -------------------- direct WebTransport door --------------------
     if do_wt {
-        // Real CA cert when --cert/--key given; otherwise self-signed + hash pin.
         let (chain, key, hash_b64) = match (&args.cert, &args.key) {
             (Some(cert), Some(key)) => {
                 let (chain, key) = viroh_wt::load_pem(cert, key)?;
@@ -241,10 +292,10 @@ async fn main() -> Result<()> {
         wt_url = Some(format!("https://{host}:{}", args.wt_port));
         wt_hash = hash_b64;
 
-        let meta = meta.clone();
+        let pool = pool.clone();
         handles.push(tokio::spawn(async move {
             while let Some(incoming) = endpoint.accept().await {
-                let meta = meta.clone();
+                let pool = pool.clone();
                 tokio::spawn(async move {
                     let session = match viroh_wt::wt_accept(incoming).await {
                         Ok(request) => match request.ok().await {
@@ -260,17 +311,14 @@ async fn main() -> Result<()> {
                         }
                     };
                     println!("+ [wt] browser connected");
-                    match wt_serve(session, cfg, meta).await {
-                        Ok(()) => println!("- [wt] browser disconnected"),
-                        Err(e) => println!("- [wt] browser ended: {e}"),
-                    }
+                    wt_serve(session, pool).await;
+                    println!("- [wt] browser disconnected");
                 });
             }
         }));
     }
 
-    // Self-register with a fleet (works with either door — the iroh node id and/or
-    // the WebTransport-direct url+hash, whichever we have).
+    // Self-register with a fleet (either door — the iroh node id and/or WT url+hash).
     if let Some(base) = args.register_url.clone() {
         if node_id_opt.is_some() || wt_url.is_some() {
             let mut transports = Vec::new();
@@ -300,50 +348,205 @@ async fn main() -> Result<()> {
     println!();
     println!("Serving (Ctrl-C to quit)...");
 
-    // Run every enabled door until it stops.
     for h in handles {
         let _ = h.await;
     }
     Ok(())
 }
 
-/// Serves one native iroh receiver over a fresh uni-stream.
-async fn iroh_serve(conn: Connection, cfg: FrameCfg, meta: Arc<StreamMeta>) -> Result<()> {
-    let mut send = conn.open_uni().await?;
-    stream_video(&mut send, cfg, meta).await
+/// Accepts bidi streams from one iroh viewer and serves each one on demand.
+async fn iroh_serve(conn: Connection, pool: Arc<Pool>) {
+    loop {
+        match conn.accept_bi().await {
+            Ok((send, recv)) => {
+                let pool = pool.clone();
+                tokio::spawn(async move {
+                    let _ = serve_stream(send, recv, pool).await;
+                });
+            }
+            Err(_) => break, // connection closed
+        }
+    }
 }
 
-/// Serves one browser over the WebTransport session's browser-initiated bi-stream.
-async fn wt_serve(session: Session, cfg: FrameCfg, meta: Arc<StreamMeta>) -> Result<()> {
-    // The browser opens the stream once its session is ready (a server-initiated
-    // stream would trip Chrome's buffered-streams limit — see the relay/browser notes).
-    let (mut send, _recv) = session.accept_bi().await?;
-    stream_video(&mut send, cfg, meta).await
+/// Accepts bidi streams from one WebTransport browser and serves each on demand.
+async fn wt_serve(session: Session, pool: Arc<Pool>) {
+    loop {
+        match session.accept_bi().await {
+            Ok((send, recv)) => {
+                let pool = pool.clone();
+                tokio::spawn(async move {
+                    let _ = serve_stream(send, recv, pool).await;
+                });
+            }
+            Err(_) => break, // session closed
+        }
+    }
 }
 
-/// The one encoder: metadata handshake, then `[u32 len][jpeg]` frames, over any
-/// writer (iroh uni-stream or WebTransport send-half — both are `AsyncWrite`).
-async fn stream_video<W: AsyncWriteExt + Unpin>(
-    w: &mut W,
-    cfg: FrameCfg,
-    meta: Arc<StreamMeta>,
-) -> Result<()> {
-    viroh::write_meta(w, &meta).await?;
+/// Handles one client-opened bidi stream, transport-agnostically. The first
+/// message says what the stream is for: `Hello` → send the catalog; `Subscribe`
+/// → stream that rendition until the client goes away.
+async fn serve_stream<S, R>(mut send: S, mut recv: R, pool: Arc<Pool>) -> Result<()>
+where
+    S: AsyncWriteExt + Unpin,
+    R: AsyncReadExt + Unpin,
+{
+    match read_json::<_, ClientControl>(&mut recv).await? {
+        Some(ClientControl::Hello) => {
+            write_json(
+                &mut send,
+                &SourceControl::Catalog {
+                    catalog: pool.catalog.clone(),
+                },
+            )
+            .await?;
+            let _ = send.flush().await;
+            let _ = send.shutdown().await; // clean finish so the client sees EOF
+        }
+        Some(ClientControl::Subscribe { track }) => {
+            // An empty/unknown track means "the source's default rendition".
+            let resolved = if pool.renditions.contains_key(&track) {
+                track
+            } else {
+                match pool.catalog.default_stream() {
+                    Some(d) => d.id.clone(),
+                    None => return Ok(()),
+                }
+            };
+            let Some(mut rx) = pool.subscribe(&resolved) else {
+                return Ok(());
+            };
+            let desc = pool.catalog.find(&resolved).cloned().unwrap();
+            let meta = StreamMeta {
+                name: pool.name.clone(),
+                started_at: pool.started_at.clone(),
+                kind: "video only".to_string(),
+                width: desc.width,
+                height: desc.height,
+                fps: desc.fps,
+                stream: Some(resolved.clone()),
+            };
+            let r = stream_media(&mut send, &mut recv, &meta, &mut rx).await;
+            pool.unsubscribe(&resolved);
+            r?;
+        }
+        // Unsubscribe on a fresh stream is a no-op; None = client opened then closed.
+        _ => {}
+    }
+    Ok(())
+}
 
-    let mut src = TimecodeSource::new(cfg.width, cfg.height, cfg.fps);
-    let start = Instant::now();
-    let frame_dur = Duration::from_secs_f64(1.0 / cfg.fps.max(1) as f64);
+/// Writes the metadata handshake then broadcast frames until the client hangs up
+/// (its send half hits EOF / reset) or a write fails.
+async fn stream_media<S, R>(
+    send: &mut S,
+    recv: &mut R,
+    meta: &StreamMeta,
+    rx: &mut broadcast::Receiver<Arc<Vec<u8>>>,
+) -> Result<()>
+where
+    S: AsyncWriteExt + Unpin,
+    R: AsyncReadExt + Unpin,
+{
+    write_meta(send, meta).await?;
+    let mut probe = [0u8; 1];
+    loop {
+        tokio::select! {
+            // The client closing its send half (or the whole stream) means it's
+            // done with this track — stop, which drops our subscription.
+            _ = recv.read(&mut probe) => break,
+            r = rx.recv() => match r {
+                Ok(frame) => {
+                    if write_frame(send, &frame).await.is_err() {
+                        break; // receiver hung up
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => break,
+            },
+        }
+    }
+    Ok(())
+}
+
+/// A shared JPEG frame handed to every subscriber of a track.
+type SharedJpeg = Arc<Vec<u8>>;
+
+/// One running encoder, shared by all subscribers of a track. Ref-counted:
+/// spawned on the first subscribe, aborted when the last subscriber leaves.
+struct Track {
+    tx: broadcast::Sender<SharedJpeg>,
+    subs: usize,
+    task: tokio::task::JoinHandle<()>,
+}
+
+/// The demand-driven rendition pool. Encoders exist only while subscribed.
+struct Pool {
+    quality: u8,
+    fps: u32,
+    name: String,
+    started_at: String,
+    renditions: HashMap<String, Rend>,
+    catalog: SourceCatalog,
+    live: Mutex<HashMap<String, Track>>,
+    /// Shared clock so every rendition shows the same timecode.
+    start: Instant,
+}
+
+impl Pool {
+    /// Subscribe to `track`, spawning its encoder if this is the first client.
+    fn subscribe(self: &Arc<Self>, track: &str) -> Option<broadcast::Receiver<SharedJpeg>> {
+        let rend = self.renditions.get(track)?.clone();
+        let mut live = self.live.lock().unwrap();
+        if let Some(t) = live.get_mut(track) {
+            t.subs += 1;
+            return Some(t.tx.subscribe());
+        }
+        let (tx, rx) = broadcast::channel(8);
+        let task = tokio::spawn(encode_loop(rend, self.quality, self.fps, self.start, tx.clone()));
+        println!("  ↑ track {track} started (1 subscriber)");
+        live.insert(track.to_string(), Track { tx, subs: 1, task });
+        Some(rx)
+    }
+
+    /// Release one subscription to `track`; stop its encoder when it hits zero.
+    fn unsubscribe(&self, track: &str) {
+        let mut live = self.live.lock().unwrap();
+        if let Some(t) = live.get_mut(track) {
+            t.subs -= 1;
+            if t.subs == 0 {
+                if let Some(t) = live.remove(track) {
+                    t.task.abort();
+                    println!("  ↓ track {track} stopped (no subscribers)");
+                }
+            }
+        }
+    }
+}
+
+/// Encodes one rendition continuously into a broadcast channel while it lives.
+async fn encode_loop(
+    rend: Rend,
+    quality: u8,
+    fps: u32,
+    start: Instant,
+    tx: broadcast::Sender<SharedJpeg>,
+) {
+    let mut src = TimecodeSource::new(rend.width, rend.height, fps).with_background(rend.bg);
+    let frame_dur = Duration::from_secs_f64(1.0 / fps.max(1) as f64);
     let mut next = Instant::now();
-
     loop {
         let frame = src.render(start.elapsed().as_millis());
-        let jpeg = video::encode_jpeg(&frame, cfg.quality)?;
-
-        // A write error means the viewer hung up; that's a normal exit.
-        if viroh::write_frame(w, &jpeg).await.is_err() {
-            break;
+        match video::encode_jpeg(&frame, quality) {
+            Ok(jpeg) => {
+                let _ = tx.send(Arc::new(jpeg));
+            }
+            Err(e) => {
+                eprintln!("encode error on track {}: {e}", rend.id);
+                break;
+            }
         }
-
         next += frame_dur;
         let now = Instant::now();
         if next > now {
@@ -352,7 +555,6 @@ async fn stream_video<W: AsyncWriteExt + Unpin>(
             next = now;
         }
     }
-    Ok(())
 }
 
 /// Periodically POSTs this sender to a fleet's `/api/register` so it appears in the
@@ -384,7 +586,6 @@ async fn register_loop(
         body["node_id"] = serde_json::json!(nid);
     }
     if let Some(u) = &wt_url {
-        // wt-direct address + (self-signed) cert hash the browser pins.
         body["wt"] = serde_json::json!({ "url": u, "hash": wt_hash });
     }
     loop {

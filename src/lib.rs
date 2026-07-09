@@ -8,9 +8,16 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// ALPN identifier for the viroh Motion-JPEG stream protocol.
-pub const ALPN: &[u8] = b"viroh/mjpeg/1";
+///
+/// `/2` is the demand-driven multi-track protocol: a client opens a bidi stream
+/// per request — `Hello` fetches the catalog, `Subscribe{track}` streams one
+/// rendition. The source produces a track only while ≥1 client wants it. It is a
+/// breaking change from `/1`'s single sender-push uni stream. The same protocol
+/// runs over both transport doors (native iroh and WebTransport), since both
+/// carry client-opened bidi streams.
+pub const ALPN: &[u8] = b"viroh/mjpeg/2";
 
-/// Stream metadata sent as the very first message on every connection, before
+/// Stream metadata sent as the very first message on every media stream, before
 /// any video frames. It is a length-prefixed JSON object (see [`write_meta`]).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StreamMeta {
@@ -23,6 +30,98 @@ pub struct StreamMeta {
     pub width: usize,
     pub height: usize,
     pub fps: u32,
+    /// Which catalog track this media stream carries (multi-track, ALPN `/2`).
+    /// Absent on a legacy single-track stream.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream: Option<String>,
+}
+
+// ── Multi-track: catalog + demand-driven control channel (ALPN /2) ──────────
+
+/// One selectable track (rendition) a source advertises.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StreamDesc {
+    /// Stable id a client subscribes by, e.g. `"hi"` / `"mid"` / `"lo"`.
+    pub id: String,
+    /// `"video"` (audio later).
+    pub kind: String,
+    /// `"mjpeg"`.
+    pub codec: String,
+    pub width: usize,
+    pub height: usize,
+    pub fps: u32,
+    /// The track served when a client subscribes without naming one.
+    #[serde(default)]
+    pub default: bool,
+    /// Human label for a picker, e.g. `"1080p"`.
+    pub label: String,
+}
+
+/// The set of tracks a source offers. Sent in reply to [`ClientControl::Hello`]
+/// (and by the fleet's catalog probe) so a client knows what it may subscribe to.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SourceCatalog {
+    pub source: String,
+    pub streams: Vec<StreamDesc>,
+}
+
+impl SourceCatalog {
+    /// The default track (the one flagged `default`, else the first).
+    pub fn default_stream(&self) -> Option<&StreamDesc> {
+        self.streams
+            .iter()
+            .find(|s| s.default)
+            .or_else(|| self.streams.first())
+    }
+    /// Look up a track by id.
+    pub fn find(&self, id: &str) -> Option<&StreamDesc> {
+        self.streams.iter().find(|s| s.id == id)
+    }
+}
+
+/// First message a client sends on a freshly-opened bidi stream (length-prefixed
+/// JSON). It selects what that stream is for. The source produces a track only
+/// while ≥1 client is subscribed to it; closing a `Subscribe` stream unsubscribes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum ClientControl {
+    /// Discovery: the source replies with its [`SourceControl::Catalog`] on this
+    /// same stream and starts no encoder.
+    Hello,
+    /// Start receiving `track` on this stream — the source writes `StreamMeta`
+    /// then frames. An empty/unknown track means "the source's default".
+    Subscribe { track: String },
+    /// Reserved: with one media stream per subscription, closing the stream is the
+    /// unsubscribe. Kept for a possible shared-control-stream client.
+    Unsubscribe { track: String },
+}
+
+/// A source → client control message (length-prefixed JSON).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum SourceControl {
+    Catalog { catalog: SourceCatalog },
+}
+
+/// Writes any value as one length-prefixed JSON message (control framing).
+pub async fn write_json<W, T>(w: &mut W, val: &T) -> Result<()>
+where
+    W: AsyncWriteExt + Unpin,
+    T: Serialize,
+{
+    write_frame(w, &serde_json::to_vec(val)?).await
+}
+
+/// Reads one length-prefixed JSON message. `Ok(None)` on a clean end-of-stream.
+pub async fn read_json<R, T>(r: &mut R) -> Result<Option<T>>
+where
+    R: AsyncReadExt + Unpin,
+    T: serde::de::DeserializeOwned,
+{
+    match read_frame(r).await? {
+        Some(msg) => Ok(Some(serde_json::from_slice(&msg)?)),
+        None => Ok(None),
+    }
 }
 
 /// Writes the [`StreamMeta`] handshake as the first length-prefixed message.

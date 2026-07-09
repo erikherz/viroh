@@ -15,10 +15,11 @@ use anyhow::{anyhow, Context, Result};
 use clap::Parser;
 use iroh::address_lookup::{PkarrPublisher, PkarrResolver};
 use iroh::{endpoint::presets, Endpoint, EndpointId, RelayMap, RelayMode};
+use tokio::io::AsyncWriteExt;
 use url::Url;
 use web_transport_quinn::Request;
 
-use viroh::{read_frame, read_meta, ALPN};
+use viroh::{read_frame, read_meta, write_json, ClientControl, ALPN};
 
 #[derive(Parser, Debug)]
 #[command(about = "Self-hosted relay: browsers watch NAT'd viroh senders over WebTransport")]
@@ -146,29 +147,42 @@ fn describe_path(conn: &iroh::endpoint::Connection) -> String {
     parts.join(" + ")
 }
 
-/// Bridges one browser session to the sender named in its request path.
+/// Bridges one browser session to the sender named in its request path. The track
+/// (rendition) comes from `?stream=hi|mid|lo`; omitted ⇒ the source's default.
 async fn handle(request: Request, iroh_ep: Arc<Endpoint>) -> Result<()> {
     // Path is like `/watch/<node_id>`; take the last non-empty segment.
-    let path = request.url.path().to_string();
+    let url = request.url.clone();
+    let path = url.path().to_string();
     let node_id = path
         .rsplit('/')
         .find(|s| !s.is_empty())
         .unwrap_or("");
     let id = EndpointId::from_str(node_id)
         .map_err(|_| anyhow!("bad or missing sender node id in path {path:?}"))?;
+    let track = url
+        .query_pairs()
+        .find(|(k, _)| k == "stream")
+        .map(|(_, v)| v.to_string())
+        .unwrap_or_default();
 
     let session = request.ok().await?;
-    println!("+ browser -> sender {id}");
+    println!("+ browser -> sender {id} (track {track:?})");
 
-    // Dial the sender over iroh and read its metadata + frames. The sender never
-    // told us (or itself) its public IP — iroh reaches it by node id, either by a
-    // holepunched DIRECT path or by RELAYING through the iroh relay server.
+    // Dial the sender over iroh. The sender never told us (or itself) its public IP
+    // — iroh reaches it by node id, via a holepunched DIRECT path or by RELAYING
+    // through the iroh relay server.
     let sender_conn = iroh_ep
         .connect(id, ALPN)
         .await
         .with_context(|| format!("dialing sender {id}"))?;
     println!("  iroh path to {id}: {}", describe_path(&sender_conn));
-    let mut recv = sender_conn.accept_uni().await?;
+
+    // Demand-driven subscribe: open a media bidi and ask for the track. `ctl` (the
+    // send half) is kept alive for the whole bridge so the subscription persists;
+    // dropping it when the browser leaves stops the source's encoder.
+    let (mut ctl, mut recv) = sender_conn.open_bi().await?;
+    write_json(&mut ctl, &ClientControl::Subscribe { track }).await?;
+    let _ = ctl.flush().await;
     let meta = read_meta(&mut recv).await?;
 
     // The browser opens a bidirectional stream once its session is ready; we write

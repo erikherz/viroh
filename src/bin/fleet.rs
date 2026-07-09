@@ -17,7 +17,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use axum::{
     body::{Body, Bytes},
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{header, StatusCode},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
@@ -28,12 +28,12 @@ use clap::Parser;
 use iroh::address_lookup::{PkarrPublisher, PkarrResolver};
 use iroh::{endpoint::presets, Endpoint, EndpointId, RelayMap, RelayMode};
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::oneshot;
 use url::Url;
 
-use viroh::{read_frame, read_meta, ALPN};
+use viroh::{read_frame, read_json, read_meta, write_json, ClientControl, SourceControl, ALPN};
 
 const LOG_CAP: usize = 300;
 const UI_HTML: &str = include_str!("../fleet_ui.html");
@@ -252,6 +252,7 @@ async fn main() -> Result<()> {
         .route("/", get(|| async { Html(UI_HTML) }))
         .route("/config", get(config))
         .route("/sources/{node_id}", get(source_page))
+        .route("/sources/{node_id}/catalog", get(source_catalog))
         .route("/sources/{node_id}/stream", get(source_stream))
         .route("/wt", get(|| async { Html(WT_PLAYER_HTML) }))
         .nest("/api", api)
@@ -490,10 +491,50 @@ async fn source_page(Path(node_id): Path<String>) -> Response {
     Html(SOURCE_PAGE_HTML.replace("{NODE_ID}", id)).into_response()
 }
 
-/// Public MJPEG bridge: dials the sender over iroh and re-emits its JPEG frames
-/// as `multipart/x-mixed-replace`, which browsers render natively in an `<img>`.
+/// Query string for the MJPEG bridge: `?stream=hi|mid|lo` picks a rendition.
+#[derive(Deserialize)]
+struct StreamQuery {
+    stream: Option<String>,
+}
+
+/// Public catalog probe: dials the sender, reads its track catalog without
+/// subscribing (no encoder starts), and returns it as JSON so a browser/portal
+/// can build a quality selector.
+async fn source_catalog(State(state): State<AppState>, Path(node_id): Path<String>) -> Response {
+    let id = match EndpointId::from_str(node_id.trim()) {
+        Ok(id) => id,
+        Err(_) => return (StatusCode::BAD_REQUEST, "invalid node id").into_response(),
+    };
+    let ep = state.inner.endpoint.clone();
+    let conn = match tokio::time::timeout(Duration::from_secs(15), ep.connect(id, ALPN)).await {
+        Ok(Ok(c)) => c,
+        Ok(Err(e)) => return (StatusCode::BAD_GATEWAY, format!("connect failed: {e}")).into_response(),
+        Err(_) => return (StatusCode::GATEWAY_TIMEOUT, "sender did not answer").into_response(),
+    };
+    let (mut cs, mut cr) = match conn.open_bi().await {
+        Ok(p) => p,
+        Err(e) => return (StatusCode::BAD_GATEWAY, format!("control open failed: {e}")).into_response(),
+    };
+    // Hello (not Subscribe) so the source sends the catalog but starts no encoder.
+    if write_json(&mut cs, &ClientControl::Hello).await.is_err() {
+        return (StatusCode::BAD_GATEWAY, "control write failed").into_response();
+    }
+    let _ = cs.flush().await;
+    match read_json::<_, SourceControl>(&mut cr).await {
+        Ok(Some(SourceControl::Catalog { catalog })) => Json(catalog).into_response(),
+        _ => (StatusCode::BAD_GATEWAY, "no catalog").into_response(),
+    }
+}
+
+/// Public MJPEG bridge: dials the sender over iroh, subscribes to the requested
+/// track (default if unspecified), and re-emits its JPEG frames as
+/// `multipart/x-mixed-replace`, which browsers render natively in an `<img>`.
 /// No transcoding — the wire format already is Motion-JPEG.
-async fn source_stream(State(state): State<AppState>, Path(node_id): Path<String>) -> Response {
+async fn source_stream(
+    State(state): State<AppState>,
+    Path(node_id): Path<String>,
+    Query(q): Query<StreamQuery>,
+) -> Response {
     let id = match EndpointId::from_str(node_id.trim()) {
         Ok(id) => id,
         Err(_) => return (StatusCode::BAD_REQUEST, "invalid node id").into_response(),
@@ -507,21 +548,32 @@ async fn source_stream(State(state): State<AppState>, Path(node_id): Path<String
         }
         Err(_) => return (StatusCode::GATEWAY_TIMEOUT, "sender did not answer").into_response(),
     };
-    let mut recv = match conn.accept_uni().await {
-        Ok(r) => r,
+
+    // Demand-driven subscribe: open a media bidi and ask for the track. `ctl` (the
+    // send half) is held for the body's lifetime so the subscription stays open;
+    // dropping it when the browser disconnects stops the source's encoder.
+    let (mut ctl, mut recv) = match conn.open_bi().await {
+        Ok(p) => p,
         Err(e) => {
-            return (StatusCode::BAD_GATEWAY, format!("stream open failed: {e}")).into_response()
+            return (StatusCode::BAD_GATEWAY, format!("control open failed: {e}")).into_response()
         }
     };
+    let track = q.stream.unwrap_or_default();
+    if write_json(&mut ctl, &ClientControl::Subscribe { track }).await.is_err() {
+        return (StatusCode::BAD_GATEWAY, "subscribe failed").into_response();
+    }
+    let _ = ctl.flush().await;
     // Consume the metadata handshake before the frames begin.
     if read_meta(&mut recv).await.is_err() {
         return (StatusCode::BAD_GATEWAY, "no stream metadata").into_response();
     }
 
     let body = Body::from_stream(async_stream::stream! {
-        // Hold the connection open for the body's lifetime; dropping it when the
-        // browser disconnects tears down the iroh stream and the sender's task.
+        // Hold the connection and the control send half open for the body's
+        // lifetime; dropping them when the browser disconnects tears down the
+        // subscription and stops the source's encoder.
         let _conn = conn;
+        let _ctl = ctl;
         loop {
             match read_frame(&mut recv).await {
                 Ok(Some(jpeg)) => {

@@ -193,6 +193,9 @@ pub struct TimecodeSource {
     frame_no: u64,
     fps: u32,
     font: Font,
+    /// Base background tint, used to visually distinguish renditions (hi/mid/lo
+    /// each get their own colour while the timecode/motion stays identical).
+    bg: [u8; 3],
 }
 
 impl TimecodeSource {
@@ -205,17 +208,30 @@ impl TimecodeSource {
             frame_no: 0,
             fps,
             font,
+            bg: [60, 60, 150], // default: the original blue-ish gradient
         }
+    }
+
+    /// Tints the background gradient. Used as a colour stand-in for real
+    /// multi-resolution encoding so a viewer can *see* which track it got.
+    pub fn with_background(mut self, bg: [u8; 3]) -> Self {
+        self.bg = bg;
+        self
     }
 
     /// Renders the frame for a given elapsed time (since stream start).
     pub fn render(&mut self, elapsed_ms: u128) -> Frame {
         let mut f = Frame::new(self.width, self.height);
 
-        // Background: a subtle vertical gradient so the picture isn't flat.
+        // Background: a subtle vertical gradient so the picture isn't flat. The
+        // gradient shades the rendition's base tint from ~40% to ~90% top→bottom.
         for y in 0..self.height {
-            let v = 16 + (y * 24 / self.height) as u8;
-            let row = [v / 3, v / 3, v];
+            let shade = 100 + (y * 130 / self.height) as u32; // 100..230
+            let row = [
+                (self.bg[0] as u32 * shade / 255) as u8,
+                (self.bg[1] as u32 * shade / 255) as u8,
+                (self.bg[2] as u32 * shade / 255) as u8,
+            ];
             for x in 0..self.width {
                 f.put(x, y, row);
             }
