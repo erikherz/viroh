@@ -1,0 +1,356 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>viroh · direct P2P → relay fallback</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body { background: #000; color: #c9d1d9; display: flex; flex-direction: column;
+         font: 13px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; }
+  header { padding: 8px 14px; border-bottom: 1px solid #21262d; display: flex;
+           gap: 12px; align-items: center; background: #0d1117; flex-wrap: wrap; }
+  h1 { font-size: 14px; margin: 0; color: #58ff8c; letter-spacing: 1px; }
+  .meta { color: #6e7681; word-break: break-all; }
+  select { background: #0d1117; color: #c9d1d9; border: 1px solid #30363d;
+           border-radius: 6px; padding: 3px 6px; font: inherit; }
+  select:disabled { opacity: .5; }
+  main { flex: 1; display: flex; align-items: center; justify-content: center;
+         padding: 12px; overflow: hidden; }
+  canvas { max-width: 100%; max-height: 100%; image-rendering: pixelated;
+           border: 1px solid #21262d; border-radius: 6px; background: #000; }
+  #status { color: #8b949e; }
+  #status.err { color: #f85149; }
+  #status.live { color: #58ff8c; }
+  /* which tier is currently serving the pixels */
+  #path { font-weight: 700; padding: 2px 9px; border-radius: 999px; letter-spacing: .5px;
+          border: 1px solid #30363d; color: #6e7681; }
+  #path.direct { color: #0d1117; background: #58ff8c; border-color: #58ff8c; }
+  #path.relay  { color: #0d1117; background: #d29922; border-color: #d29922; }
+  #path.dead   { color: #f85149; border-color: #f85149; }
+  #log { margin: 0; padding: 8px 14px; max-height: 40vh; overflow: auto;
+         border-top: 1px solid #21262d; background: #0b0f14; color: #9aa4ad;
+         white-space: pre-wrap; word-break: break-all; font-size: 12px; }
+  #log .e { color: #f85149; }
+  #log .k { color: #58ff8c; }
+  #log .w { color: #d29922; }
+  #log .c { color: #79c0ff; }
+</style>
+</head>
+<body>
+<header>
+  <h1>◧ viroh</h1>
+  <span id="path">connecting…</span>
+  <label>track <select id="q" disabled><option>…</option></select></label>
+  <span class="meta" id="meta"></span>
+  <span style="flex:1"></span>
+  <span id="status">connecting…</span>
+</header>
+<main>
+  <canvas id="v" width="640" height="480"></canvas>
+</main>
+<pre id="log"></pre>
+
+<!-- @moq/lite (moq-lite-04) for the RELAY tier only; the DIRECT tier uses raw
+     WebTransport and needs no library. Loaded from esm.sh — no build step. -->
+<script type="importmap">
+{ "imports": { "@moq/lite": "https://esm.sh/@moq/lite@0.2.0" } }
+</script>
+<script type="module">
+import * as Moq from "@moq/lite";
+
+// ═══════════════════════════════════════════════════════════════════════════
+//  Two-tier fallback player — DIRECT P2P  →  RELAY / CDN.
+//
+//  Tier 1 "direct P2P": raw WebTransport straight to a viroh-sender's own door
+//     (viroh-sender --wt), pinning its self-signed cert via serverCertificateHashes
+//     — the "join my Mac from my Mac / LAN" hash trick. NO relay, NO cloud. Viroh's
+//     length-prefixed frame protocol (hello→catalog, subscribe→JPEG frames).
+//  Tier 2 "relay / CDN": @moq/lite + MJSF through a moq-relay (local dev relay or
+//     the ams MoQ CDN, JWT-gated) — used only if the direct door isn't reachable.
+//
+//  Both tiers end in JPEG → ImageDecoder → canvas, so the renderer is shared.
+//
+//    ?direct=<wt-url>&hash=<b64>   tier 1 (both required to enable it)
+//    ?relay=<moq-url>             tier 2 (pass the ?jwt= CDN url at runtime)
+//    ?broadcast=<name>           relay broadcast name (default: viroh)
+//    ?stream=<id>                optional initial rendition for the direct tier
+//    ?probeMs=<n>                per-tier probe budget before falling through (2500)
+// ═══════════════════════════════════════════════════════════════════════════
+const qs = new URLSearchParams(location.search);
+const broadcastName = qs.get("broadcast") || "viroh";
+const wantTrack = qs.get("stream") || "";
+const probeMs = Number(qs.get("probeMs") || 2500);
+const TIERS = [
+  { tier: "direct", kind: "viroh-wt", label: "Direct P2P (WebTransport)",
+    url: qs.get("direct") || "", hash: qs.get("hash") || "" },
+  { tier: "relay",  kind: "moq-lite", label: "Relay / CDN",
+    url: qs.get("relay") || "" },
+].filter((t) => t.url && (t.kind !== "viroh-wt" || t.hash)); // direct needs a cert hash
+
+const statusEl = document.getElementById("status");
+const pathEl = document.getElementById("path");
+const metaEl = document.getElementById("meta");
+const sel = document.getElementById("q");
+const canvas = document.getElementById("v");
+const ctx = canvas.getContext("2d");
+const logEl = document.getElementById("log");
+
+const t0 = performance.now();
+const ms = () => "+" + Math.round(performance.now() - t0) + "ms";
+function log(msg, cls) {
+  const line = "[viroh " + ms() + "] " + msg;
+  console.log(line);
+  const span = document.createElement("span");
+  if (cls) span.className = cls;
+  span.textContent = line + "\n";
+  logEl.appendChild(span);
+  logEl.scrollTop = logEl.scrollHeight;
+}
+const setStatus = (t, cls) => { statusEl.textContent = t; statusEl.className = cls || ""; };
+const setPath = (t, cls) => { pathEl.textContent = t; pathEl.className = cls || ""; };
+const redact = (u) => { try { const x = new URL(u); x.search = ""; return x.toString(); } catch (_) { return String(u).split("?")[0]; } };
+const timeout = (label, w) => new Promise((_, rej) => setTimeout(() => rej(new Error(label + " timeout")), w));
+
+// ── shared bits ─────────────────────────────────────────────────────────────
+const MJSF_HEADER_LEN = 12, FLAG_MOTION = 0x0002;
+function parseMjsf(bytes) {
+  if (bytes.byteLength < MJSF_HEADER_LEN) throw new Error("MJSF object too short");
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const flags = dv.getUint16(2, false);
+  return { motion: (flags & FLAG_MOTION) !== 0, ptsMs: Number(dv.getBigUint64(4, false)),
+           payload: bytes.subarray(MJSF_HEADER_LEN) };
+}
+function b64ToBytes(b64) {
+  b64 = b64.replace(/ /g, "+").replace(/-/g, "+").replace(/_/g, "/");
+  while (b64.length % 4) b64 += "=";
+  const bin = atob(b64); const a = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) a[i] = bin.charCodeAt(i);
+  return a;
+}
+function concat(a, b) { const c = new Uint8Array(a.length + b.length); c.set(a, 0); c.set(b, a.length); return c; }
+function frameJson(obj) {
+  const body = new TextEncoder().encode(JSON.stringify(obj));
+  const out = new Uint8Array(4 + body.length);
+  new DataView(out.buffer).setUint32(0, body.length, false);
+  out.set(body, 4); return out;
+}
+function makeFramer(readable) {
+  const reader = readable.getReader();
+  let buf = new Uint8Array(0);
+  async function fill(n) {
+    while (buf.length < n) { const { value, done } = await reader.read(); if (done) return false; buf = concat(buf, value); }
+    return true;
+  }
+  return {
+    async next() {
+      if (!(await fill(4))) return null;
+      const len = new DataView(buf.buffer, buf.byteOffset, 4).getUint32(0, false);
+      if (!(await fill(4 + len))) return null;
+      const p = buf.slice(4, 4 + len); buf = buf.slice(4 + len); return p;
+    },
+    cancel() { try { reader.cancel(); } catch (_) {} },
+  };
+}
+
+// ── freshest-frame renderer (shared by both tiers) ──────────────────────────
+let latest = null, streaming = false;
+async function drawJpeg(bytes) {
+  try {
+    const dec = new ImageDecoder({ data: bytes, type: "image/jpeg" });
+    const { image } = await dec.decode();
+    if (canvas.width !== image.displayWidth || canvas.height !== image.displayHeight) {
+      canvas.width = image.displayWidth; canvas.height = image.displayHeight;
+    }
+    ctx.drawImage(image, 0, 0); image.close(); dec.close();
+  } catch (e) { log("frame decode error: " + (e && e.message), "e"); }
+}
+async function renderLoop() {
+  while (streaming) {
+    if (latest) { const b = latest; latest = null; await drawJpeg(b); }
+    else await new Promise((r) => setTimeout(r, 5));
+  }
+}
+
+let gen = 0; // supersedes an old media loop when we switch tracks
+
+// ═══ TIER 1 — DIRECT P2P over raw WebTransport (viroh-sender --wt) ═══════════
+async function connectDirect(t) {
+  log("  serverCertificateHashes: sha-256 (" + t.hash.length + " b64 chars)");
+  const bytes = b64ToBytes(t.hash);
+  const wt = new WebTransport(new URL(t.url), {
+    serverCertificateHashes: [{ algorithm: "sha-256", value: bytes.buffer }],
+  });
+  wt.closed.catch(() => {}); // avoid unhandled-rejection noise
+  await Promise.race([wt.ready, timeout("wt.ready", probeMs)]);
+  log("  wt.ready — session established", "k");
+  // Fetch catalog over a throwaway hello stream.
+  const s = await wt.createBidirectionalStream();
+  const w = s.writable.getWriter();
+  await w.write(frameJson({ op: "hello" }));
+  await w.close();
+  const fr = makeFramer(s.readable);
+  const p = await Promise.race([fr.next(), timeout("catalog", probeMs)]);
+  fr.cancel();
+  if (!p) throw new Error("no catalog");
+  const cat = JSON.parse(new TextDecoder().decode(p)).catalog; // {source, streams:[...]}
+  return { wt, cat };
+}
+let directSub = null;
+async function subscribeDirect(wt, track) {
+  const myGen = ++gen;
+  if (directSub) { try { await directSub.writer.close(); } catch (_) {} directSub.framer.cancel(); directSub = null; }
+  const s = await wt.createBidirectionalStream();
+  const w = s.writable.getWriter();
+  await w.write(frameJson({ op: "subscribe", track: track || "" })); // keep writable OPEN
+  const fr = makeFramer(s.readable);
+  directSub = { writer: w, framer: fr };
+  const metaBytes = await fr.next();
+  if (myGen !== gen) return;
+  if (!metaBytes) { log("subscribe: no metadata", "e"); return; }
+  const m = JSON.parse(new TextDecoder().decode(metaBytes));
+  metaEl.textContent = `${m.name} · ${m.stream || "?"} · ${m.width}×${m.height} @ ${m.fps}fps`;
+  setStatus("live · " + (m.stream || "?"), "live");
+  (async () => { while (myGen === gen) { const p = await fr.next(); if (p === null) break; latest = p; } })();
+}
+function setupDirect(est) {
+  sel.innerHTML = "";
+  let initial = wantTrack;
+  for (const s of est.cat.streams) {
+    const o = document.createElement("option");
+    o.value = s.id; o.textContent = `${s.id} · ${s.width}×${s.height}`;
+    if ((wantTrack && s.id === wantTrack) || (!wantTrack && s.default)) { o.selected = true; initial = s.id; }
+    sel.appendChild(o);
+  }
+  sel.disabled = est.cat.streams.length <= 1;
+  sel.onchange = () => subscribeDirect(est.wt, sel.value).catch((e) => log("switch error: " + (e && e.message), "e"));
+  return subscribeDirect(est.wt, initial);
+}
+
+// ═══ TIER 2 — RELAY / CDN over @moq/lite + MJSF ═════════════════════════════
+async function connectRelay(t) {
+  const conn = await Promise.race([Moq.Connection.connect(new URL(t.url)), timeout("connect", probeMs)]);
+  log("  connected (moq-lite)", "k");
+  // best-effort announce wait
+  try {
+    const announced = conn.announced();
+    const timer = new Promise((r) => setTimeout(() => r("__t__"), Math.min(1500, probeMs)));
+    for (;;) {
+      const res = await Promise.race([announced.next(), timer]);
+      if (res === "__t__" || !res) break;
+      if (res.active && (res.path === broadcastName || String(res.path).endsWith(broadcastName))) { log("  broadcast online", "k"); break; }
+    }
+    try { announced.close(); } catch (_) {}
+  } catch (_) {}
+  const bc = conn.consume(Moq.Path.from(broadcastName));
+  const deadline = performance.now() + probeMs;
+  let catalog;
+  while (!catalog && performance.now() < deadline) {
+    try {
+      const catTrack = bc.subscribe("catalog.json", 0);
+      catalog = await Promise.race([catTrack.readJson(), new Promise((r) => setTimeout(() => r(undefined), 700))]);
+      try { catTrack.close(); } catch (_) {}
+    } catch (e) { log("  catalog retry: " + (e && e.message), "w"); }
+    if (!catalog) await new Promise((r) => setTimeout(r, 250));
+  }
+  if (!catalog) { try { conn.close(); } catch (_) {} throw new Error("no catalog within " + probeMs + "ms"); }
+  return { conn, broadcast: bc, catalog };
+}
+let relayTrack = null;
+async function subscribeRelay(broadcast, trackName) {
+  const myGen = ++gen;
+  if (relayTrack) { try { relayTrack.close(); } catch (_) {} relayTrack = null; }
+  const track = broadcast.subscribe(trackName, 0);
+  relayTrack = track;
+  metaEl.textContent = `${broadcastName} · ${trackName}`;
+  setStatus("live · " + trackName, "live");
+  let lastGroup = null, dropped = 0, seen = 0, lastPts = null;
+  (async () => {
+    for (;;) {
+      let seq;
+      try { seq = await track.readFrameSequence(); }
+      catch (e) { if (myGen === gen) log("read error: " + (e && e.message), "e"); return; }
+      if (myGen !== gen) { try { track.close(); } catch (_) {} return; }
+      if (!seq) { log("track ended", "w"); return; }
+      const { group, data } = seq;
+      if (lastGroup !== null && group > lastGroup + 1) { dropped += group - lastGroup - 1; log(`gap: dropped groups (total ${dropped})`, "w"); }
+      lastGroup = group;
+      let m; try { m = parseMjsf(data); } catch (e) { log("bad object: " + e.message, "e"); continue; }
+      latest = m.payload; seen++;
+      if (seen % 15 === 0 || m.motion) {
+        const dt = lastPts != null ? m.ptsMs - lastPts : 0; const fps = dt > 0 ? (1000 / dt).toFixed(1) : "?";
+        setStatus(`live · ${trackName} · grp ${group} · ~${fps}fps${m.motion ? " · motion" : ""}`, "live");
+      }
+      lastPts = m.ptsMs;
+    }
+  })();
+}
+function setupRelay(est) {
+  sel.innerHTML = "";
+  const tracks = (est.catalog.tracks || []).filter((t) => t.packaging === "mjpeg");
+  const set = (est.catalog.switchingSets || [])[0];
+  const preferred = set ? set.default : (tracks[0] && tracks[0].name);
+  for (const t of tracks) {
+    const o = document.createElement("option");
+    o.value = t.name; o.textContent = `${t.name} · ${t.width}×${t.height}${t.variable ? " · vfr" : ""} · ${t.groupPolicy}`;
+    if (t.name === preferred) o.selected = true;
+    sel.appendChild(o);
+  }
+  sel.disabled = tracks.length <= 1;
+  sel.onchange = () => subscribeRelay(est.broadcast, sel.value).catch((e) => log("switch error: " + (e && e.message), "e"));
+  return subscribeRelay(est.broadcast, preferred);
+}
+
+// ── establish: walk tiers in order; first that yields a catalog wins ─────────
+async function tryTier(t) {
+  setPath("↯ " + t.label, "");
+  setStatus("trying " + t.tier + " …");
+  log(`── tier '${t.tier}' (${t.label}) → ${redact(t.url)}`, "c");
+  try {
+    const est = t.kind === "viroh-wt" ? await connectDirect(t) : await connectRelay(t);
+    return { ...est, t };
+  } catch (e) { log("  " + t.tier + " failed: " + (e && e.message) + " — falling through", "w"); return null; }
+}
+
+let sessionToken = 0;
+async function establishAndRun() {
+  const myToken = ++sessionToken;
+  streaming = false; latest = null;
+  let est = null;
+  for (const t of TIERS) { est = await tryTier(t); if (est) break; }
+  if (myToken !== sessionToken) return; // superseded
+  if (!est) { setPath("all tiers down", "dead"); setStatus("no path — retrying…", "err"); setTimeout(establishAndRun, 4000); return; }
+
+  const t = est.t;
+  setPath(t.tier === "direct" ? "● Direct P2P" : "● Relay / CDN", t.tier);
+  log(`▶ serving via '${t.tier}' — ${t.label}`, "k");
+  streaming = true; renderLoop();
+  try { await (t.kind === "viroh-wt" ? setupDirect(est) : setupRelay(est)); }
+  catch (e) { log("setup error: " + (e && e.message), "e"); }
+
+  // On session loss, re-run the WHOLE ladder (a recovered direct door re-wins).
+  const onLost = () => {
+    if (myToken !== sessionToken) return;
+    streaming = false;
+    setStatus("path lost — re-selecting…", "err"); setPath("re-selecting…", "");
+    setTimeout(establishAndRun, 1500);
+  };
+  const closed = t.kind === "viroh-wt" ? est.wt.closed : est.conn.closed;
+  if (closed) (closed.finally ? closed.finally(onLost) : Promise.resolve(closed).then(onLost, onLost));
+}
+
+async function run() {
+  log("viroh fallback player", "k");
+  log("tiers = [" + TIERS.map((t) => t.tier + ":" + redact(t.url)).join("  ") + "]  broadcast = " + broadcastName);
+  log("WebTransport: " + (typeof WebTransport !== "undefined") + "   ImageDecoder: " + (typeof ImageDecoder !== "undefined"));
+  if (typeof WebTransport === "undefined") { setStatus("no WebTransport (use Chrome)", "err"); setPath("unsupported", "dead"); return; }
+  if (typeof ImageDecoder === "undefined") { setStatus("no ImageDecoder (use Chrome)", "err"); setPath("unsupported", "dead"); return; }
+  if (!TIERS.length) { setStatus("no endpoints — pass ?direct=&hash= and/or ?relay=", "err"); setPath("no endpoints", "dead"); return; }
+  establishAndRun();
+}
+run().catch((e) => { log("fatal: " + (e && (e.stack || e.message || e)), "e"); setStatus("error (see log)", "err"); setPath("error", "dead"); });
+</script>
+</body>
+</html>
