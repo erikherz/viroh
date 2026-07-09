@@ -1,0 +1,317 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>viroh · MJSF player · P2P → CDN fallback</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body { background: #000; color: #c9d1d9; display: flex; flex-direction: column;
+         font: 13px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; }
+  header { padding: 8px 14px; border-bottom: 1px solid #21262d; display: flex;
+           gap: 12px; align-items: center; background: #0d1117; flex-wrap: wrap; }
+  h1 { font-size: 14px; margin: 0; color: #58ff8c; letter-spacing: 1px; }
+  .meta { color: #6e7681; word-break: break-all; }
+  select { background: #0d1117; color: #c9d1d9; border: 1px solid #30363d;
+           border-radius: 6px; padding: 3px 6px; font: inherit; }
+  select:disabled { opacity: .5; }
+  main { flex: 1; display: flex; align-items: center; justify-content: center;
+         padding: 12px; overflow: hidden; }
+  canvas { max-width: 100%; max-height: 100%; image-rendering: pixelated;
+           border: 1px solid #21262d; border-radius: 6px; background: #000; }
+  #status { color: #8b949e; }
+  #status.err { color: #f85149; }
+  #status.live { color: #58ff8c; }
+  /* the path badge: which tier is currently serving the pixels */
+  #path { font-weight: 700; padding: 2px 9px; border-radius: 999px; letter-spacing: .5px;
+          border: 1px solid #30363d; color: #6e7681; }
+  #path.p2p { color: #0d1117; background: #58ff8c; border-color: #58ff8c; }
+  #path.cdn { color: #0d1117; background: #d29922; border-color: #d29922; }
+  #path.dead { color: #f85149; border-color: #f85149; }
+  #log { margin: 0; padding: 8px 14px; max-height: 40vh; overflow: auto;
+         border-top: 1px solid #21262d; background: #0b0f14; color: #9aa4ad;
+         white-space: pre-wrap; word-break: break-all; font-size: 12px; }
+  #log .e { color: #f85149; }
+  #log .k { color: #58ff8c; }
+  #log .w { color: #d29922; }
+  #log .c { color: #79c0ff; }
+</style>
+</head>
+<body>
+<header>
+  <h1>◧ viroh · mjsf</h1>
+  <span id="path">connecting…</span>
+  <label>track <select id="q" disabled><option>…</option></select></label>
+  <span class="meta" id="meta"></span>
+  <span style="flex:1"></span>
+  <span id="status">connecting…</span>
+</header>
+<main>
+  <canvas id="v" width="640" height="480"></canvas>
+</main>
+<pre id="log"></pre>
+
+<!-- @moq/lite (moq-lite-04 transport) loaded straight from esm.sh — no build step. -->
+<script type="importmap">
+{ "imports": { "@moq/lite": "https://esm.sh/@moq/lite@0.2.0" } }
+</script>
+<script type="module">
+import * as Moq from "@moq/lite";
+
+// ═══════════════════════════════════════════════════════════════════════════
+//  Two-tier connect-with-fallback player.
+//
+//  A browser cannot be an iroh peer (iroh is a native Rust QUIC stack; browsers
+//  only speak WebTransport). So "P2P via iroh" here means: the browser races a
+//  DIRECT / edge WebTransport endpoint first — a nearby moq-relay fed over iroh
+//  by a viroh-sender, no cloud hop — and falls back to the ams MoQ CDN only if
+//  that direct path can't deliver a catalog. iroh lives on the source→edge leg;
+//  the browser→edge leg is direct WebTransport (that is the "P2P": no CDN).
+//
+//    ?p2p=<url>   tier 1 — direct / iroh edge   (default: local dev relay)
+//    ?cdn=<url>   tier 2 — ams MoQ CDN fallback (pass the ?jwt= URL at runtime)
+//    ?broadcast=  broadcast name (default: viroh)
+//    ?probeMs=    per-tier catalog probe budget before falling through (default 2500)
+// ═══════════════════════════════════════════════════════════════════════════
+const MJSF_HEADER_LEN = 12;
+const FLAG_MOTION = 0x0002;
+function parseMjsf(bytes) {
+  if (bytes.byteLength < MJSF_HEADER_LEN) throw new Error("MJSF object too short");
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const flags = dv.getUint16(2, false);
+  return {
+    frameType: dv.getUint8(0), jpegQ: dv.getUint8(1), flags,
+    motion: (flags & FLAG_MOTION) !== 0,
+    ptsMs: Number(dv.getBigUint64(4, false)),
+    payload: bytes.subarray(MJSF_HEADER_LEN),
+  };
+}
+
+const qs = new URLSearchParams(location.search);
+const broadcastName = qs.get("broadcast") || "viroh";
+const probeMs = Number(qs.get("probeMs") || 2500);
+// Ordered tiers. Any with an empty URL is skipped, so ?cdn= alone still works.
+const TIERS = [
+  { tier: "p2p", label: "P2P · iroh edge", url: qs.get("p2p") || "http://localhost:4443/anon" },
+  { tier: "cdn", label: "ams MoQ CDN",     url: qs.get("cdn") || "" },
+].filter((t) => t.url);
+
+const statusEl = document.getElementById("status");
+const pathEl = document.getElementById("path");
+const metaEl = document.getElementById("meta");
+const sel = document.getElementById("q");
+const canvas = document.getElementById("v");
+const ctx = canvas.getContext("2d");
+const logEl = document.getElementById("log");
+
+const t0 = performance.now();
+const ms = () => "+" + Math.round(performance.now() - t0) + "ms";
+function log(msg, cls) {
+  const line = "[mjsf " + ms() + "] " + msg;
+  console.log(line);
+  const span = document.createElement("span");
+  if (cls) span.className = cls;
+  span.textContent = line + "\n";
+  logEl.appendChild(span);
+  logEl.scrollTop = logEl.scrollHeight;
+}
+const setStatus = (t, cls) => { statusEl.textContent = t; statusEl.className = cls || ""; };
+const setPath = (t, cls) => { pathEl.textContent = t; pathEl.className = cls || ""; };
+// Never print a bearer token: strip the query (?jwt=…) from any URL we log.
+const redact = (u) => { try { const x = new URL(u); x.search = ""; return x.toString(); } catch (_) { return String(u).split("?")[0]; } };
+const timeout = (label, msWait) => new Promise((_, rej) => setTimeout(() => rej(new Error(label + " timeout")), msWait));
+
+// ── freshest-frame renderer ─────────────────────────────────────────────────
+let latest = null, streaming = false, drawn = 0;
+async function drawJpeg(bytes) {
+  try {
+    const dec = new ImageDecoder({ data: bytes, type: "image/jpeg" });
+    const { image } = await dec.decode();
+    if (canvas.width !== image.displayWidth || canvas.height !== image.displayHeight) {
+      canvas.width = image.displayWidth; canvas.height = image.displayHeight;
+    }
+    ctx.drawImage(image, 0, 0); image.close(); dec.close(); drawn++;
+  } catch (e) { log("frame decode error: " + (e && e.message), "e"); }
+}
+async function renderLoop() {
+  while (streaming) {
+    if (latest) { const b = latest; latest = null; await drawJpeg(b); }
+    else await new Promise((r) => setTimeout(r, 5));
+  }
+}
+
+// ── subscription (one track at a time; switching re-subscribes) ─────────────
+let broadcast = null, current = null, gen = 0;
+let received = 0, lastGroup = null, dropped = 0, lastPts = null;
+
+async function subscribe(trackName) {
+  const myGen = ++gen;
+  if (current) { try { current.close(); } catch (_) {} current = null; }
+  lastGroup = null; lastPts = null;
+  const track = broadcast.subscribe(trackName, 0);
+  current = track;
+  metaEl.textContent = `${broadcastName} · ${trackName}`;
+  log("subscribed track '" + trackName + "'", "k");
+
+  (async () => {
+    for (;;) {
+      let seq;
+      try { seq = await track.readFrameSequence(); }
+      catch (e) { if (myGen === gen) log("read error: " + (e && e.message), "e"); return; }
+      if (myGen !== gen) { try { track.close(); } catch (_) {} return; }
+      if (!seq) { log("track ended", "w"); return; }
+      const { group, data } = seq;
+      if (lastGroup !== null && group > lastGroup + 1) {
+        const gap = group - lastGroup - 1; dropped += gap;
+        log(`gap: ${gap} group(s) dropped before ${group} (total ${dropped})`, "w");
+      }
+      lastGroup = group;
+      let m;
+      try { m = parseMjsf(data); } catch (e) { log("bad object: " + e.message, "e"); continue; }
+      latest = m.payload; received++;
+      if (received % 15 === 0 || m.motion) {
+        const dt = lastPts != null ? m.ptsMs - lastPts : 0;
+        const fps = dt > 0 ? (1000 / dt).toFixed(1) : "?";
+        setStatus(`live · ${trackName} · grp ${group} · ~${fps}fps${m.motion ? " · motion" : ""}`, "live");
+      }
+      lastPts = m.ptsMs;
+    }
+  })();
+}
+
+function buildPicker(catalog) {
+  sel.innerHTML = "";
+  const tracks = (catalog.tracks || []).filter((t) => t.packaging === "mjpeg");
+  const set = (catalog.switchingSets || [])[0];
+  const preferred = set ? set.default : (tracks[0] && tracks[0].name);
+  for (const t of tracks) {
+    const o = document.createElement("option");
+    o.value = t.name;
+    o.textContent = `${t.name} · ${t.width}×${t.height}${t.variable ? " · vfr" : ""} · ${t.groupPolicy}`;
+    if (t.name === preferred) o.selected = true;
+    sel.appendChild(o);
+  }
+  sel.disabled = tracks.length <= 1;
+  sel.onchange = () => subscribe(sel.value).catch((e) => log("switch error: " + e.message, "e"));
+  return preferred;
+}
+
+async function waitAnnounced(conn, name, timeoutMs) {
+  let announced;
+  try { announced = conn.announced(); }
+  catch (e) { log("announce unavailable (" + (e && e.message) + ") — subscribing anyway", "w"); return; }
+  const timer = new Promise((r) => setTimeout(() => r("__timeout__"), timeoutMs));
+  try {
+    for (;;) {
+      const res = await Promise.race([announced.next(), timer]);
+      if (res === "__timeout__") { log("announce: timeout — subscribing anyway", "w"); return; }
+      if (!res) { log("announce: stream ended — subscribing anyway", "w"); return; }
+      log("announce: " + res.path + " active=" + res.active);
+      if (res.active && (res.path === name || String(res.path).endsWith(name))) {
+        log("broadcast online", "k"); return;
+      }
+    }
+  } catch (e) {
+    log("announce error (" + (e && e.message) + ") — subscribing anyway", "w");
+  } finally { try { announced.close(); } catch (_) {} }
+}
+
+// ── try ONE tier: connect + wait announce + read catalog, all time-boxed. ────
+//    Returns {conn, broadcast, catalog} on success, or null to fall through.
+async function tryTier(t) {
+  setPath("↯ " + t.label, "");
+  setStatus("trying " + t.tier + " …");
+  log(`── tier '${t.tier}' (${t.label}) → ${redact(t.url)}`, "c");
+  let conn;
+  try {
+    conn = await Promise.race([Moq.Connection.connect(new URL(t.url)), timeout("connect", probeMs)]);
+    log("  connected (moq-lite)", "k");
+  } catch (e) { log("  connect failed: " + (e && e.message), "e"); return null; }
+
+  try { await waitAnnounced(conn, broadcastName, Math.min(1500, probeMs)); }
+  catch (_) {}
+  const bc = conn.consume(Moq.Path.from(broadcastName));
+
+  // Probe the catalog within the remaining budget; give up → fall through.
+  const deadline = performance.now() + probeMs;
+  let catalog;
+  while (!catalog && performance.now() < deadline) {
+    try {
+      const catTrack = bc.subscribe("catalog.json", 0);
+      catalog = await Promise.race([
+        catTrack.readJson(),
+        new Promise((r) => setTimeout(() => r(undefined), 700)),
+      ]);
+      try { catTrack.close(); } catch (_) {}
+    } catch (e) { log("  catalog retry: " + (e && e.message), "w"); }
+    if (!catalog) await new Promise((r) => setTimeout(r, 250));
+  }
+  if (!catalog) {
+    log("  no catalog on " + t.tier + " within " + probeMs + "ms — falling through", "w");
+    try { conn.close(); } catch (_) {}
+    return null;
+  }
+  return { conn, broadcast: bc, catalog };
+}
+
+// ── establish: walk the tiers in order, first that delivers a catalog wins. ──
+async function establish() {
+  for (const t of TIERS) {
+    const got = await tryTier(t);
+    if (got) {
+      setPath(t.tier === "p2p" ? "● P2P (iroh edge)" : "● CDN (ams)", t.tier);
+      log(`▶ serving via '${t.tier}' — ${t.label}`, "k");
+      return { ...got, tier: t };
+    }
+  }
+  return null;
+}
+
+async function run() {
+  log("player loading @moq/lite …", "k");
+  log("tiers = [" + TIERS.map((t) => t.tier + ":" + redact(t.url)).join("  ") + "]  broadcast = " + broadcastName);
+  log("WebTransport: " + (typeof WebTransport !== "undefined") + "   ImageDecoder: " + (typeof ImageDecoder !== "undefined"));
+  if (typeof ImageDecoder === "undefined") { setStatus("no ImageDecoder (use Chrome)", "err"); setPath("unsupported", "dead"); return; }
+  if (!TIERS.length) { setStatus("no endpoints — pass ?p2p= and/or ?cdn=", "err"); setPath("no endpoints", "dead"); return; }
+
+  const est = await establish();
+  if (!est) {
+    setPath("all tiers down", "dead");
+    setStatus("no path to stream — retrying…", "err");
+    setTimeout(run, 4000);
+    return;
+  }
+
+  broadcast = est.broadcast;
+  const names = (est.catalog.tracks || []).map((t) => t.name).join(", ");
+  log("catalog: sf=" + est.catalog.streamingFormat + " tracks=[" + names + "]", "k");
+
+  const initial = buildPicker(est.catalog);
+  streaming = true;
+  renderLoop();
+  await subscribe(initial);
+
+  // On session drop, re-run the WHOLE fallback ladder: the edge may have come
+  // back (prefer P2P again) or, if it's still down, we re-pin to the CDN.
+  const onClosed = () => {
+    streaming = false;
+    setStatus("path lost — re-selecting…", "err");
+    setPath("re-selecting…", "");
+    setTimeout(run, 1500);
+  };
+  if (est.conn.closed) {
+    (est.conn.closed.finally ? est.conn.closed.finally(onClosed)
+                             : Promise.resolve(est.conn.closed).then(onClosed, onClosed));
+  }
+}
+
+run().catch((e) => {
+  log("fatal: " + (e && (e.stack || e.message || e)), "e");
+  setStatus("error (see log)", "err");
+  setPath("error", "dead");
+});
+</script>
+</body>
+</html>
