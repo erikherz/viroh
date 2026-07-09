@@ -189,8 +189,11 @@ async function connectDirect(t) {
   // Fetch catalog over a throwaway hello stream.
   const s = await wt.createBidirectionalStream();
   const w = s.writable.getWriter();
-  await w.write(frameJson({ op: "hello" }));
-  await w.close();
+  // Send hello, then tolerate STOP_SENDING on our write half: after the sender
+  // reads the hello it drops its recv side (it needs nothing more from us), so
+  // write()/close() may reject — benign, the catalog is on the readable half.
+  try { await w.write(frameJson({ op: "hello" })); } catch (_) {}
+  try { await w.close(); } catch (_) {}
   const fr = makeFramer(s.readable);
   const p = await Promise.race([fr.next(), timeout("catalog", probeMs)]);
   fr.cancel();
