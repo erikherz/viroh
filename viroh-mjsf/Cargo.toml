@@ -1,0 +1,28 @@
+[package]
+name = "viroh-mjsf"
+version = "0.1.0"
+edition = "2021"
+description = "Viroh -> MJSF -> MoQ bridge: publish Motion-JPEG into a moq-lite relay (Phase 0 spike)"
+
+[dependencies]
+# Reuse viroh's synthetic video source (TimecodeSource, encode/decode_jpeg) and
+# the MJSF wire codec (viroh::mjsf).
+viroh = { path = ".." }
+
+# moq-lite transport + native client (crates.io; same moq-lite-04 protocol as the
+# local `cargo run --bin moq-relay` dev relay).
+moq-lite = { version = "0.15", features = ["serde"] }
+moq-native = "0.13"
+
+tokio = { version = "1", features = ["full"] }
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+bytes = "1"
+url = "2"
+serde_json = "1"
+rand = "0.8"
+tracing = "0.1"
+
+[[bin]]
+name = "mjsf-bridge"
+path = "src/main.rs"

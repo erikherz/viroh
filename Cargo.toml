@@ -27,7 +27,7 @@ async-stream = "0.3"
 # The WebTransport sender + self-hosted relay live in their own workspace member
 # so `wtransport`'s dependency tree stays out of the core iroh binaries.
 [workspace]
-members = ["viroh-wt"]
+members = ["viroh-wt", "viroh-mjsf"]
 # viroh-sender/receiver/relay live in viroh-wt (they carry the WebTransport stack);
 # viroh-fleet + the lib are here. Build all of them with a plain `cargo build`.
 default-members = [".", "viroh-wt"]
