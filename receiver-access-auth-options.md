@@ -20,6 +20,16 @@ open the video stream) for anyone who fails.
 > n0 directory (or our own `directory.viroh.net`) *and* still gate who may watch. The
 > directory is the phonebook; the access check is the bouncer at the sender's door.
 
+> **Update (2026-07-09) — the demand-driven `/2` protocol gives these a natural hook.**
+> A client now opens a bidi stream and sends a `ClientControl` message (`Hello` /
+> `Subscribe{track}`) **before any frames**, over both iroh and WebTransport. So the
+> accept-time check below is really a **per-`Subscribe` hook**: the sender can authorize
+> each subscription — and even **per track** (e.g. guests get `lo`, owners get `hi`) —
+> then simply decline to open that media stream on failure. Option B's "send a token
+> first" is now a one-field addition to `Subscribe` rather than a new handshake. Option
+> A's `conn.remote_id()` check still applies to the **iroh** door; WebTransport has no
+> node id, so gate that door with B or C. Still all design-only — nothing implemented.
+
 ---
 
 ## Option A — Allow-list by receiver node id (recommended for controlled viewers)

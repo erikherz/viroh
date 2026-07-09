@@ -6,8 +6,8 @@ video agents and **watch any of them as real video in a browser**.
 
 | binary | role |
 | --- | --- |
-| `viroh-sender` | synthesizes a 640×480 timecode signal, encodes Motion-JPEG, and serves it over **iroh and/or direct WebTransport** (one encoder, two doors) |
-| `viroh-receiver` | dials a sender over **iroh** (`<node-id>`) or **WebTransport** (`--wt <url>`), decodes, renders colored half-block ASCII |
+| `viroh-sender` | advertises a **catalog** of renditions (hi/mid/lo) and encodes Motion-JPEG **on demand** — only tracks a client is watching — over **iroh and/or direct WebTransport** (one pool, two doors) |
+| `viroh-receiver` | dials a sender over **iroh** (`<node-id>`) or **WebTransport** (`--wt <url>`), subscribes to a track (`--stream hi\|mid\|lo`), decodes, renders colored half-block ASCII — **switch quality live with number keys** |
 | `viroh-relay` | bridges a NAT'd iroh sender to browsers over WebTransport |
 | `viroh-fleet` | web UI + JSON API to start/stop/monitor many sender agents on one host, plus a browser gateway (`/sources/<id>`) to watch any agent's real video |
 
@@ -37,7 +37,8 @@ cargo build --release
 ```
 
 Quit the receiver with **`q`**, **Esc**, or **Ctrl-C**; it restores your terminal
-on exit. Many receivers can watch one sender at once.
+on exit. Many receivers can watch one sender at once. Switch quality live with number
+keys — **`1`**/**`2`**/**`3`** → hi/mid/lo — or start on one with `--stream lo`.
 
 **A fleet, via the web app:**
 
@@ -165,18 +166,20 @@ sender re-registers every 20 s, so the ~13-day cert hash stays current automatic
 ## How it works
 
 ```
- sender                                            receiver
- ──────                                            ────────
- TimecodeSource ─ 640×480 RGB frame
-       │
- jpeg-encoder ─── Motion-JPEG ─┐
-       │                       │   ① JSON metadata  ② … JPEG frames …
- iroh QUIC uni-stream ─────────┼───────────────────────►  iroh QUIC uni-stream
-   (ALPN "viroh/mjpeg/1")      │                              │
-                                          zune-jpeg ── decode ─ RGB
-                                                │
-                                          ASCII renderer ─► terminal
+ client (receiver · browser · fleet)               sender
+ ───────────────────────────────────               ──────
+ open bidi ── Hello ──────────────────────────────► SourceCatalog { hi, mid, lo }
+        ◄──────────────────── catalog ──────────────
+ open bidi ── Subscribe{ track:"lo" } ────────────► demand-driven encoder pool
+                                                    (1 encoder per watched track,
+        ◄─ StreamMeta{stream:"lo"} · …JPEG frames …  ref-counted, stops at 0 watchers)
+              │
+ zune-jpeg ── decode ─ RGB ─► ASCII renderer / <canvas> / <img>
 ```
+
+The client opens **every** stream (a bidi stream per request), so nothing is ever
+server-pushed — the identical protocol (ALPN `viroh/mjpeg/2`) runs over an iroh QUIC
+bidi stream **or** a WebTransport bidi stream.
 
 - **Codec:** [`jpeg-encoder`](https://crates.io/crates/jpeg-encoder) (encode) +
   [`zune-jpeg`](https://crates.io/crates/zune-jpeg) (decode), both pure Rust. Each
@@ -187,15 +190,37 @@ sender re-registers every 20 s, so the ~13-day cert hash stays current automatic
   ([`fontdue`](https://crates.io/crates/fontdue) + JetBrains Mono ExtraBold);
   its strokes are dilated and edge-sharpened on a black panel so the digits stay
   legible after the heavy downsample to terminal cells.
-- **Wire protocol** on the uni-stream:
-  1. **One metadata message** — length-prefixed JSON `StreamMeta`:
-     `{ name, started_at (RFC 3339), kind: "video only", width, height, fps }`.
-  2. **Then video frames** — each `[u32 big-endian length][JPEG bytes]`.
+- **Wire protocol — demand-driven, ALPN `viroh/mjpeg/2`.** The client opens one bidi
+  stream per request; the first length-prefixed JSON message says what it's for:
+  1. **`Hello`** → the source replies with a `SourceCatalog` (`{ source, streams: [{ id,
+     kind, codec, width, height, fps, default, label }] }`) and starts no encoder.
+  2. **`Subscribe { track }`** → the source writes one `StreamMeta` (`{ name, started_at,
+     kind, width, height, fps, stream }`), then video frames — each `[u32 big-endian
+     length][JPEG bytes]` — until the client closes the stream (which unsubscribes).
+
+  The source runs a **ref-counted encoder pool**: a rendition is encoded only while ≥1
+  client is subscribed to it. An empty/unknown `track` resolves to the catalog default.
 - **Renderer:** by default uses Unicode upper-half-block characters (`▀`) — each
   cell carries two vertically-stacked pixels (foreground = top, background =
   bottom), doubling vertical resolution. `--ascii` switches to a brightness-ramp
   character set instead. Either way it's sized to your terminal and colored with
   ANSI escapes (24-bit or 256-color).
+
+### Multi-track — renditions on demand
+
+Every sender advertises three renditions in its catalog: **`hi`** (full res),
+**`mid`** (⅔), and **`lo`** (½). As a visible stand-in for real per-rendition encoding
+they're colour-coded — **hi = green, mid = amber, lo = red** — over the same
+timecode/motion, so a switch is unmistakable. A client picks one and can **switch live**
+without reconnecting (it just opens a new `Subscribe` stream and drops the old one):
+
+- **terminal:** `viroh-receiver <id> --stream lo`, then number keys **`1`/`2`/`3`**;
+- **browser:** a **quality** dropdown on the player pages (`/sources/<id>` and `/wt`);
+- **fleet gateway:** `GET /sources/<id>/stream?stream=lo`, catalog at `GET /sources/<id>/catalog`.
+
+Nothing is encoded for a track no one is watching, so an idle sender advertising three
+renditions costs nothing until a viewer subscribes. Swap `TimecodeSource` for a real
+capture + scaler and the renditions become genuine resolution/bitrate tiers.
 
 ### Preview the source without networking
 
@@ -217,7 +242,7 @@ connection's TLS is authenticated with these keys directly (no certificate
 authority), so connecting to an id guarantees you reached exactly that peer.
 
 To establish a connection iroh needs three things: the **EndpointId**, some way
-to **find** it (addressing), and an **ALPN** (here `viroh/mjpeg/1`) so both sides
+to **find** it (addressing), and an **ALPN** (here `viroh/mjpeg/2`) so both sides
 agree on the protocol.
 
 **Finding a peer — discovery.** We use the `presets::N0` defaults, which turn on:
@@ -353,8 +378,9 @@ Motion-JPEG, the gateway just re-emits the frames as
 
 | method + path | action |
 | --- | --- |
-| `GET /sources/{node-id}` | player page (auto-reconnects if the sender drops) |
-| `GET /sources/{node-id}/stream` | the live MJPEG bridge the page's `<img>` consumes |
+| `GET /sources/{node-id}` | player page — quality dropdown, auto-reconnects if the sender drops |
+| `GET /sources/{node-id}/catalog` | the sender's rendition catalog as JSON (no encoder starts) |
+| `GET /sources/{node-id}/stream[?stream=hi\|mid\|lo]` | the live MJPEG bridge the page's `<img>` consumes; `?stream=` picks a rendition (default if omitted) |
 
 These two routes are **public** (no token) by design: anyone with the URL can
 watch, matching iroh's "a node id is discoverable" model. The `/api/*` control
