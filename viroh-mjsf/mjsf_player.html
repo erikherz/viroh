@@ -184,6 +184,22 @@ function buildPicker(catalog) {
   return preferred;
 }
 
+// Wait (best-effort, with timeout) until our broadcast is announced active —
+// mirrors the Rust subscriber, which waits for the announce before subscribing.
+async function waitAnnounced(conn, name, timeoutMs) {
+  const announced = conn.announced();
+  const timer = new Promise((r) => setTimeout(() => r("__timeout__"), timeoutMs));
+  try {
+    for (;;) {
+      const res = await Promise.race([announced.next(), timer]);
+      if (res === "__timeout__") { log("announce: timeout — subscribing anyway", "w"); return; }
+      if (!res) { log("announce: stream ended", "w"); return; }
+      log("announce: " + res.path + " active=" + res.active);
+      if (res.path === name && res.active) { log("broadcast online", "k"); return; }
+    }
+  } finally { try { announced.close(); } catch (_) {} }
+}
+
 async function run() {
   log("player loading @moq/lite …", "k");
   log("relay = " + relayUrl + "   broadcast = " + broadcastName);
@@ -201,17 +217,27 @@ async function run() {
     setTimeout(run, 4000);
     return;
   }
-  setStatus("connected — reading catalog…");
+  setStatus("connected — waiting for broadcast…");
+  await waitAnnounced(conn, broadcastName, 2500);
+  setStatus("online — reading catalog…");
   broadcast = conn.consume(Moq.Path.from(broadcastName));
 
+  // Retry the catalog read: re-subscribe with a short read timeout until a
+  // catalog group arrives (the publisher re-publishes it periodically).
   let catalog;
-  try {
-    const catTrack = broadcast.subscribe("catalog.json", 0);
-    catalog = await catTrack.readJson();
-    try { catTrack.close(); } catch (_) {}
-    if (!catalog) throw new Error("empty catalog");
-  } catch (e) {
-    log("catalog error: " + (e && e.message), "e");
+  for (let i = 0; i < 15 && !catalog; i++) {
+    try {
+      const catTrack = broadcast.subscribe("catalog.json", 0);
+      catalog = await Promise.race([
+        catTrack.readJson(),
+        new Promise((r) => setTimeout(() => r(undefined), 700)),
+      ]);
+      try { catTrack.close(); } catch (_) {}
+    } catch (e) { log("catalog read retry: " + (e && e.message), "w"); }
+    if (!catalog) await new Promise((r) => setTimeout(r, 400));
+  }
+  if (!catalog) {
+    log("catalog error: empty catalog", "e");
     setStatus("no catalog", "err");
     setTimeout(run, 4000);
     return;

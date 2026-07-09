@@ -161,16 +161,21 @@ async fn produce(mut video: TrackProducer, mut catalog: TrackProducer, args: Pub
         Policy::Interval => GroupPolicy::Interval { ms: args.interval_ms },
     };
 
-    // Publish the MSF catalog once, on its own track.
+    // The MSF catalog, (re)published periodically on its own track so late
+    // joiners always find a recent catalog group.
     let cat = MsfCatalog::new(
         vec![MjsfTrack::new(VIDEO_TRACK, args.width, args.height, args.fps, policy).variable(args.vfr)],
         vec![],
     );
-    {
-        let mut g = catalog.create_group(Group::from(0u64))?;
+    let mut cat_seq: u64 = 0;
+    let mut publish_catalog = |catalog: &mut TrackProducer, seq: u64| -> Result<()> {
+        let mut g = catalog.create_group(Group::from(seq))?;
         g.write_frame(Bytes::from(cat.to_json()))?;
         g.finish()?;
-    }
+        Ok(())
+    };
+    publish_catalog(&mut catalog, cat_seq)?;
+    let mut last_cat = Instant::now();
 
     let mut src = TimecodeSource::new(args.width, args.height, args.fps);
     let start = Instant::now();
@@ -235,6 +240,13 @@ async fn produce(mut video: TrackProducer, mut catalog: TrackProducer, args: Pub
                 if active { "active" } else { "idle" },
                 if motion { " motion" } else { "" }
             );
+        }
+
+        // Re-publish the catalog every ~2s so newly-joining subscribers find it.
+        if last_cat.elapsed() >= Duration::from_secs(2) {
+            cat_seq += 1;
+            publish_catalog(&mut catalog, cat_seq)?;
+            last_cat = Instant::now();
         }
 
         next_tick += frame_dur;
