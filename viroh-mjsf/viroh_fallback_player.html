@@ -207,7 +207,9 @@ async function subscribeDirect(wt, track) {
   if (directSub) { try { await directSub.writer.close(); } catch (_) {} directSub.framer.cancel(); directSub = null; }
   const s = await wt.createBidirectionalStream();
   const w = s.writable.getWriter();
+  log("direct: subscribing '" + (track || "(default)") + "' …", "c");
   await w.write(frameJson({ op: "subscribe", track: track || "" })); // keep writable OPEN
+  log("direct: subscribe sent — awaiting meta", "c");
   const fr = makeFramer(s.readable);
   directSub = { writer: w, framer: fr };
   const metaBytes = await fr.next();
@@ -216,7 +218,19 @@ async function subscribeDirect(wt, track) {
   const m = JSON.parse(new TextDecoder().decode(metaBytes));
   metaEl.textContent = `${m.name} · ${m.stream || "?"} · ${m.width}×${m.height} @ ${m.fps}fps`;
   setStatus("live · " + (m.stream || "?"), "live");
-  (async () => { while (myGen === gen) { const p = await fr.next(); if (p === null) break; latest = p; } })();
+  log("direct: meta ok, receiving frames…", "k");
+  (async () => {
+    let n = 0;
+    try {
+      while (myGen === gen) {
+        const p = await fr.next();
+        if (p === null) { log("direct: media stream ended", "w"); break; }
+        latest = p; n++;
+        if (n === 1) log("direct: first frame (" + p.length + " bytes)", "k");
+        else if (n % 30 === 0) log("direct: " + n + " frames received", "c");
+      }
+    } catch (e) { if (myGen === gen) log("direct: media loop error: " + (e && e.message), "e"); }
+  })();
 }
 function setupDirect(est) {
   sel.innerHTML = "";
