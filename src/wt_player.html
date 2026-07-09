@@ -14,6 +14,9 @@
            gap: 12px; align-items: center; background: #0d1117; }
   h1 { font-size: 14px; margin: 0; color: #58ff8c; letter-spacing: 1px; }
   .meta { color: #6e7681; word-break: break-all; }
+  select { background: #0d1117; color: #c9d1d9; border: 1px solid #30363d;
+           border-radius: 6px; padding: 3px 6px; font: inherit; }
+  select:disabled { opacity: .5; }
   main { flex: 1; display: flex; align-items: center; justify-content: center;
          padding: 12px; overflow: hidden; }
   canvas { max-width: 100%; max-height: 100%; image-rendering: pixelated;
@@ -31,6 +34,7 @@
 <body>
 <header>
   <h1>◧ viroh · wt</h1>
+  <label>quality <select id="q" disabled><option>…</option></select></label>
   <span class="meta" id="meta"></span>
   <span style="flex:1"></span>
   <span id="status">connecting…</span>
@@ -40,13 +44,15 @@
 </main>
 <pre id="log"></pre>
 <script>
-const BUILD = "2026-07-03e-latest";
+const BUILD = "2026-07-09-multitrack";
 const q = new URLSearchParams(location.search);
 const url = q.get("url");
 const hashB64 = q.get("hash");
+const wantTrack = q.get("stream") || ""; // optional initial rendition
 
 const statusEl = document.getElementById("status");
 const metaEl = document.getElementById("meta");
+const sel = document.getElementById("q");
 const canvas = document.getElementById("v");
 const ctx = canvas.getContext("2d");
 const logEl = document.getElementById("log");
@@ -64,14 +70,12 @@ function log(msg, cls) {
 }
 function setStatus(t, cls) { statusEl.textContent = t; statusEl.className = cls || ""; }
 
-// Dump every useful property of a (WebTransport)Error.
 function describeError(e) {
   const out = {};
   try { out.name = e && e.name; } catch (_) {}
   try { out.message = e && e.message; } catch (_) {}
-  try { out.source = e && e.source; } catch (_) {}                 // "session" | "stream"
+  try { out.source = e && e.source; } catch (_) {}
   try { out.streamErrorCode = e && e.streamErrorCode; } catch (_) {}
-  try { out.constructor = e && e.constructor && e.constructor.name; } catch (_) {}
   try {
     for (const k of Object.getOwnPropertyNames(e || {})) {
       if (!(k in out)) { try { out[k] = e[k]; } catch (_) {} }
@@ -94,6 +98,40 @@ function concat(a, b) {
   return c;
 }
 
+// Frame one JSON control message as [u32 BE len][utf8 json] (the wire framing).
+function frameJson(obj) {
+  const body = new TextEncoder().encode(JSON.stringify(obj));
+  const out = new Uint8Array(4 + body.length);
+  new DataView(out.buffer).setUint32(0, body.length, false);
+  out.set(body, 4);
+  return out;
+}
+
+// A length-prefixed frame reader over a WebTransport stream's readable half.
+function makeFramer(readable) {
+  const reader = readable.getReader();
+  let buf = new Uint8Array(0);
+  async function fill(n) {
+    while (buf.length < n) {
+      const { value, done } = await reader.read();
+      if (done) return false;
+      buf = concat(buf, value);
+    }
+    return true;
+  }
+  return {
+    async next() {
+      if (!(await fill(4))) return null;
+      const len = new DataView(buf.buffer, buf.byteOffset, 4).getUint32(0, false);
+      if (!(await fill(4 + len))) return null;
+      const p = buf.slice(4, 4 + len);
+      buf = buf.slice(4 + len);
+      return p;
+    },
+    cancel() { try { reader.cancel(); } catch (_) {} },
+  };
+}
+
 async function drawJpeg(bytes) {
   try {
     const dec = new ImageDecoder({ data: bytes, type: "image/jpeg" });
@@ -110,136 +148,161 @@ async function drawJpeg(bytes) {
   }
 }
 
+// Freshest-frame renderer: always draw the newest JPEG, drop any backlog.
+let latest = null, received = 0, drawn = 0, streaming = true;
+async function renderLoop() {
+  while (streaming) {
+    if (latest) {
+      const bytes = latest; latest = null;
+      await drawJpeg(bytes);
+      drawn++;
+    } else {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+  }
+}
+
+// The current media subscription. A generation counter supersedes the old frame
+// loop when we switch tracks so only one writes `latest`.
+let sub = null;   // { writer, framer }
+let gen = 0;
+
+// Fetch the catalog over a throwaway control stream (Hello → catalog, no encoder).
+async function fetchCatalog(wt) {
+  const s = await wt.createBidirectionalStream();
+  const w = s.writable.getWriter();
+  await w.write(frameJson({ op: "hello" }));
+  await w.close(); // done sending; readable still delivers the catalog
+  const fr = makeFramer(s.readable);
+  const p = await fr.next();
+  fr.cancel();
+  if (!p) throw new Error("no catalog");
+  const msg = JSON.parse(new TextDecoder().decode(p));
+  return msg.catalog; // { source, streams: [...] }
+}
+
+// Subscribe to `track` on a fresh media stream. Tears down the previous one
+// (closing its writable half unsubscribes it at the source).
+async function subscribe(wt, track) {
+  const myGen = ++gen;
+  if (sub) {
+    try { await sub.writer.close(); } catch (_) {}
+    sub.framer.cancel();
+    sub = null;
+  }
+  const s = await wt.createBidirectionalStream();
+  const w = s.writable.getWriter();
+  await w.write(frameJson({ op: "subscribe", track: track || "" }));
+  // NOTE: do NOT close the writer — the source watches this half for EOF to know
+  // we've unsubscribed. It stays open for the life of the subscription.
+  const fr = makeFramer(s.readable);
+  sub = { writer: w, framer: fr };
+
+  const metaBytes = await fr.next();
+  if (myGen !== gen) return; // superseded by a newer switch
+  if (!metaBytes) { log("subscribe: no metadata", "e"); return; }
+  const m = JSON.parse(new TextDecoder().decode(metaBytes));
+  metaEl.textContent = `${m.name} · ${m.stream || "?"} · ${m.width}×${m.height} @ ${m.fps}fps`;
+  log("META: " + JSON.stringify(m), "k");
+  setStatus("live · " + (m.stream || "?"), "live");
+
+  (async () => {
+    while (myGen === gen) {
+      const p = await fr.next();
+      if (p === null) break;
+      latest = p; received++;
+    }
+  })();
+}
+
+function buildPicker(wt, cat) {
+  sel.innerHTML = "";
+  let initial = wantTrack;
+  for (const s of cat.streams) {
+    const o = document.createElement("option");
+    o.value = s.id;
+    o.textContent = `${s.id} · ${s.width}×${s.height}`;
+    if ((wantTrack && s.id === wantTrack) || (!wantTrack && s.default)) {
+      o.selected = true; initial = s.id;
+    }
+    sel.appendChild(o);
+  }
+  sel.disabled = false;
+  sel.onchange = () => subscribe(wt, sel.value).catch((e) =>
+    log("switch error: " + JSON.stringify(describeError(e)), "e"));
+  return initial;
+}
+
 async function run() {
   log("player build " + BUILD, "k");
-  log("userAgent: " + navigator.userAgent);
-  log("WebTransport available: " + (typeof WebTransport !== "undefined"));
-  log("ImageDecoder available: " + (typeof ImageDecoder !== "undefined"));
+  log("WebTransport: " + (typeof WebTransport !== "undefined") +
+      "  ImageDecoder: " + (typeof ImageDecoder !== "undefined"));
   log("url = " + url);
 
-  if (!url) { setStatus("missing ?url=", "err"); log("missing ?url", "e"); return; }
-  if (typeof WebTransport === "undefined") {
-    setStatus("no WebTransport", "err"); log("WebTransport undefined", "e"); return;
-  }
+  if (!url) { setStatus("missing ?url=", "err"); return; }
+  if (typeof WebTransport === "undefined") { setStatus("no WebTransport", "err"); return; }
 
   const opts = {};
   if (hashB64) {
     const bytes = b64ToBytes(hashB64);
     log("serverCertificateHashes: sha-256, " + bytes.length + " bytes (expect 32)");
     opts.serverCertificateHashes = [{ algorithm: "sha-256", value: bytes.buffer }];
-  } else {
-    log("no ?hash — expecting a CA-trusted cert");
   }
 
   let wt;
   try {
-    log("constructing WebTransport…");
     wt = new WebTransport(url, opts);
-    log("constructed; awaiting .ready");
   } catch (e) {
     log("CONSTRUCTOR threw: " + JSON.stringify(describeError(e)), "e");
     setStatus("constructor error", "err");
     return;
   }
-
-  // .closed usually carries a more specific reason than .ready's rejection.
   wt.closed
     .then((info) => log("wt.closed RESOLVED: " + JSON.stringify(info)))
     .catch((e) => log("wt.closed REJECTED: " + JSON.stringify(describeError(e)), "e"));
 
   try {
     await wt.ready;
-    log("wt.ready RESOLVED — session established", "k");
-    setStatus("connected — waiting for video…");
+    log("wt.ready — session established", "k");
+    setStatus("connected — fetching catalog…");
   } catch (e) {
     log("wt.ready REJECTED: " + JSON.stringify(describeError(e)), "e");
     setStatus("handshake failed (see log)", "err");
-    // don't hammer-reconnect while debugging; retry once after 4s
     setTimeout(run, 4000);
     return;
   }
 
-  // The BROWSER opens the stream (not the server). A WebTransport stream can only
-  // be created after wt.ready, so this guarantees the session is fully established
-  // before any video flows. If the server pushed a stream first (server-initiated),
-  // Chrome buffers it pre-handshake, trips WEBTRANSPORT_BUFFERED_STREAMS_LIMIT, and
-  // kills the session with "Opening handshake failed" ~4s later.
-  let reader;
+  let cat;
   try {
-    log("opening bidirectional stream (browser-initiated → session is ready before server pushes)…");
-    const stream = await wt.createBidirectionalStream();
-    reader = stream.readable.getReader();
-    log("bidi stream open", "k");
+    cat = await fetchCatalog(wt);
+    log("catalog: " + cat.streams.map((s) => s.id).join(", "), "k");
   } catch (e) {
-    log("bidi-stream error: " + JSON.stringify(describeError(e)), "e");
-    setStatus("stream error", "err");
+    log("catalog error: " + JSON.stringify(describeError(e)), "e");
+    setStatus("no catalog (old sender?)", "err");
     setTimeout(run, 4000);
     return;
   }
-  let buf = new Uint8Array(0);
-  let sawMeta = false;
-  let received = 0, drawn = 0;
-  let latest = null;      // freshest undrawn JPEG; stale frames are dropped
-  let streaming = true;
 
-  async function fill(n) {
-    while (buf.length < n) {
-      const { value, done } = await reader.read();
-      if (done) return false;
-      buf = concat(buf, value);
-    }
-    return true;
-  }
-
-  // Decode/draw is decoupled from the network read: always render the FRESHEST
-  // frame and drop any that piled up while we were decoding. Keeps latency bounded
-  // and playback smooth when a link (e.g. an iroh-relayed hop) can't sustain full fps.
-  async function renderLoop() {
-    while (streaming) {
-      if (latest) {
-        const bytes = latest; latest = null;
-        await drawJpeg(bytes);
-        drawn++;
-        if (drawn === 1 || drawn % 30 === 0)
-          log("drawn " + drawn + " (recv " + received + ", dropped " + (received - drawn) + ")");
-      } else {
-        await new Promise((r) => setTimeout(r, 5));
-      }
-    }
-  }
+  const initial = buildPicker(wt, cat);
+  streaming = true;
   renderLoop();
 
   try {
-    while (true) {
-      if (!(await fill(4))) { log("stream ended (header)"); break; }
-      const len = new DataView(buf.buffer, buf.byteOffset, 4).getUint32(0, false);
-      if (!(await fill(4 + len))) { log("stream ended (payload)"); break; }
-      const payload = buf.slice(4, 4 + len);
-      buf = buf.slice(4 + len);
-
-      if (!sawMeta) {
-        sawMeta = true;
-        try {
-          const m = JSON.parse(new TextDecoder().decode(payload));
-          metaEl.textContent = `${m.name} · ${m.width}×${m.height} @ ${m.fps}fps`;
-          log("META: " + JSON.stringify(m), "k");
-          setStatus("live", "live");
-        } catch (e) { log("meta parse error: " + e, "e"); setStatus("live", "live"); }
-        continue;
-      }
-      // Live stream: keep only the newest frame. If the renderer hasn't drawn the
-      // previous one yet, it's already stale — drop it rather than build a backlog.
-      latest = payload;
-      received++;
-    }
+    await subscribe(wt, initial);
   } catch (e) {
-    log("read loop error: " + JSON.stringify(describeError(e)), "e");
+    log("subscribe error: " + JSON.stringify(describeError(e)), "e");
+    setStatus("stream error", "err");
+    streaming = false;
+    setTimeout(run, 4000);
+    return;
   }
 
-  streaming = false;
-  setStatus("stream ended — reconnecting…", "err");
-  log("read loop ended (recv " + received + ", drawn " + drawn + ")");
-  setTimeout(run, 4000);
+  // When the session drops, stop rendering and reconnect from scratch.
+  wt.closed.finally(() => {
+    streaming = false;
+    setStatus("session ended — reconnecting…", "err");
+    setTimeout(run, 4000);
+  });
 }
 
 run();
