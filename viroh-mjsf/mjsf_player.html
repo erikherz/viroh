@@ -187,16 +187,22 @@ function buildPicker(catalog) {
 // Wait (best-effort, with timeout) until our broadcast is announced active —
 // mirrors the Rust subscriber, which waits for the announce before subscribing.
 async function waitAnnounced(conn, name, timeoutMs) {
-  const announced = conn.announced();
+  let announced;
+  try { announced = conn.announced(); }
+  catch (e) { log("announce unavailable (" + (e && e.message) + ") — subscribing anyway", "w"); return; }
   const timer = new Promise((r) => setTimeout(() => r("__timeout__"), timeoutMs));
   try {
     for (;;) {
       const res = await Promise.race([announced.next(), timer]);
       if (res === "__timeout__") { log("announce: timeout — subscribing anyway", "w"); return; }
-      if (!res) { log("announce: stream ended", "w"); return; }
+      if (!res) { log("announce: stream ended — subscribing anyway", "w"); return; }
       log("announce: " + res.path + " active=" + res.active);
-      if (res.path === name && res.active) { log("broadcast online", "k"); return; }
+      if (res.active && (res.path === name || String(res.path).endsWith(name))) {
+        log("broadcast online", "k"); return;
+      }
     }
+  } catch (e) {
+    log("announce error (" + (e && e.message) + ") — subscribing anyway", "w");
   } finally { try { announced.close(); } catch (_) {} }
 }
 
@@ -218,7 +224,8 @@ async function run() {
     return;
   }
   setStatus("connected — waiting for broadcast…");
-  await waitAnnounced(conn, broadcastName, 2500);
+  try { await waitAnnounced(conn, broadcastName, 1500); }
+  catch (e) { log("announce wait threw (" + (e && e.message) + ") — continuing", "w"); }
   setStatus("online — reading catalog…");
   broadcast = conn.consume(Moq.Path.from(broadcastName));
 
@@ -260,7 +267,10 @@ async function run() {
   }
 }
 
-run();
+run().catch((e) => {
+  log("fatal: " + (e && (e.stack || e.message || e)), "e");
+  setStatus("error (see log)", "err");
+});
 </script>
 </body>
 </html>

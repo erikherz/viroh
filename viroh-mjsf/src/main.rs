@@ -164,10 +164,13 @@ async fn publish(config: Config, client: moq_native::Client, args: PublishArgs) 
     origin.publish_broadcast(&config.broadcast, broadcast.consume());
     let reconnect = client.with_publish(origin.consume()).reconnect(config.url.clone());
 
+    // Never print the URL's query string — it may carry a `?jwt=<token>` secret.
+    let mut shown = config.url.clone();
+    shown.set_query(None);
     println!(
         "publishing '{}' -> {}  ({} renditions @ {}fps, {}{}{})",
         config.broadcast,
-        config.url,
+        shown,
         rends.len(),
         args.fps,
         args.group_policy_label(),
@@ -288,7 +291,9 @@ async fn subscribe(config: Config, client: moq_native::Client) -> Result<()> {
     let origin = Origin::produce();
     let reconnect = client.with_consume(origin.clone()).reconnect(config.url.clone());
 
-    println!("subscribing '{}' <- {}", config.broadcast, config.url);
+    let mut shown = config.url.clone();
+    shown.set_query(None);
+    println!("subscribing '{}' <- {}", config.broadcast, shown);
     let path: moq_lite::Path<'_> = config.broadcast.clone().into();
     let mut origin = origin
         .consume_only(&[path])
